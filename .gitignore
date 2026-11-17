@@ -1,5 +1,19 @@
-venv/
+# .gitignore
 .env
+venv/
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+pip-log.txt
+pip-delete-this-directory.txt
+.venv
+research.db
+output/*.md
+.vscode/
+.idea/
+.DS_Store
 *.log

@@ -12,21 +12,28 @@ research_task:
 
 writing_task:
   description: >
-    Using the research dossier provided by the research task, write a comprehensive 
-    technical article on {topic}. Follow this structure: Title, Executive Summary, 
-    Deep Dive Analysis, Practical Implementation / Use Cases, Challenges & Trade-offs, 
-    and Future Outlook. The article must be 1,000 to 1,500 words long and use clean Markdown.
+    Using the research dossier provided by the research task, write a comprehensive
+    technical article on {topic}.
+    CURRENT YEAR: 2026.
+    Follow this structure: Title, Executive Summary, Deep Dive Analysis, Practical
+    Implementation / Use Cases, Challenges & Trade-offs, and Future Outlook.
+    The article must be 1,000 to 1,500 words long and use clean Markdown.
+
+    STRICT TEMPORAL RULE: You are writing in 2026. Do NOT use 2022 dates.
+    All citations must use the live URLs provided in the research dossier.
   expected_output: >
-    A complete markdown draft between 1,000 and 1,500 words including all structural 
-    sections, inline citations, and analytical depth. Output ONLY the markdown content.
+    A complete markdown draft between 1,000 and 1,500 words written with 2026
+    temporal accuracy, including all structural sections, inline citations from
+    live URLs, and analytical depth. Output ONLY the markdown content.
 
 editing_task:
   description: >
-    Perform a complete editorial review of the drafted article. Cross-examine claims 
-    against the research dossier, verify logical transitions, fix formatting flaws, 
+    Perform a complete editorial review of the drafted article. Cross-examine claims
+    against the research dossier, verify logical transitions, fix formatting flaws,
     and produce the final publication version.
-    IMPORTANT: Output ONLY the final article in raw Markdown. Do NOT include any function 
+    Ensure the writer has NOT hallucinated 2022 dates and that all context is 2026.
+    IMPORTANT: Output ONLY the final article in raw Markdown. Do NOT include any function
     calls, JSON blocks, or conversational commentary explaining what you did.
   expected_output: >
-    A publication-ready markdown article with verified citations, cohesive tone, 
-    and precise technical accuracy.
+    A publication-ready markdown article with verified citations from live URLs,
+    accurate 2026 temporal context, cohesive tone, and precise technical accuracy.

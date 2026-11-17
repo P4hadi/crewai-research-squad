@@ -6,7 +6,6 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 import litellm
-import copy
 
 # ==============================================================================
 # MONKEY-PATCH: Fix CrewAI 1.14.x Bug with Groq (Strip cache_breakpoint)
