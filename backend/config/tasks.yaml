@@ -1,0 +1,59 @@
+planning_task:
+  description: >
+    Analyze the specific research topic: '{topic}'. Formulate a structured research plan comprising
+    3 to 5 core sub-topics, specific search queries focusing only on '{topic}', and evaluation criteria.
+  expected_output: >
+    A structured research plan for '{topic}' in Markdown containing sub-questions,
+    targeted search strings, and analytical goals.
+
+search_task:
+  description: >
+    Using the research plan, execute targeted web searches on '{topic}' to gather
+    candidate authoritative URLs, technical papers, and empirical benchmark sources.
+    Strictly focus on the topic '{topic}' and avoid disjointed topics.
+  expected_output: >
+    A list of candidate sources with titles, URLs, and initial query context for '{topic}'.
+
+reading_task:
+  description: >
+    Scrape and extract text from the candidate sources discovered during the search task about '{topic}'.
+    Parse key factual claims, metrics, and evidence relevant to '{topic}'.
+  expected_output: >
+    A detailed extraction dossier for '{topic}' containing source URLs, raw text excerpts,
+    and extracted factual claims.
+
+critic_task:
+  description: >
+    Audit all extracted sources and factual claims for '{topic}'.
+    Task: Review extracted data and sources. Retain all sources that provide any relevant
+    technical data, code snippets, or factual evidence related to '{topic}'.
+    Operate under the context that the current year is 2026.
+    Do not enforce strict source 'prestige'—focus on data utility for the research report.
+    Ensure all approved data is formatted clearly and accurately reflects the 2026 state of knowledge.
+  expected_output: >
+    A verified source dossier containing approved data, structured API responses,
+    and technical excerpts for '{topic}' validated for 2026 relevance.
+
+writing_task:
+  description: >
+    Synthesize a master-level technical literature review on '{topic}'.
+    CURRENT YEAR: 2026.
+
+    CONSTRAINTS:
+    1. WORD COUNT: Minimum 1,500 words. Be exhaustive and detailed.
+    2. STRUCTURE: Title, Abstract, Introduction, Historical Context, Deep Technical
+       Analysis (partitioned by sub-topics), Comparative Evaluation, Industry Implications,
+       Challenges & Strategic Roadmap, and a formal References section.
+    3. CITATIONS: Use formal inline citations for every factual claim.
+       STRICTLY use the live URLs provided in the 'Approved Sources' context for all citations.
+    4. TEMPORAL ACCURACY: You are writing in 2026. NEVER hallucinate 2022 dates.
+       Treat all incoming Tavily data as current (2026) intelligence.
+    5. DATA USAGE: Prioritize the provided approved sources for evidence and synthesis.
+       If sources are present, they are your primary ground truth for 2026.
+
+    Approved Sources for '{topic}':
+    {approved_sources}
+  expected_output: >
+    A publication-ready, 1,500+ word academic markdown document about '{topic}' written in 2026.
+    Ensure deep analytical rigor, professional formatting, and accurate 2026 temporal context.
+    Output ONLY the markdown content.
