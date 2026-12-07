@@ -32,7 +32,7 @@ def get_configured_llm() -> LLM:
     raise ValueError(f"Unsupported LLM provider '{provider}'.")
 
 def load_yaml_config(file_path: Path) -> Dict[str, Any]:
-    with open(file_path, "r", encoding="utf-8") as f:
+    with open(file_path, "r", encoding="utf-8", errors="replace") as f:
         return yaml.safe_load(f)
 
 class ResearchCrewAgents:

@@ -58,7 +58,7 @@ else:
     with col1:
         with st.expander("📝 Live Execution Logs", expanded=True):
             if os.path.exists(log_file):
-                with open(log_file, "r") as f:
+                with open(log_file, "r", encoding="utf-8", errors="replace") as f:
                     logs = f.read()
                 st.code(logs[-3000:], language="text")
             else:
@@ -67,7 +67,7 @@ else:
     with col2:
         with st.expander("⚡ Live Document Stream", expanded=True):
             if os.path.exists(output_path):
-                with open(output_path, "r") as f:
+                with open(output_path, "r", encoding="utf-8", errors="replace") as f:
                     streamed_content = f.read()
                 st.markdown(streamed_content)
             else:
@@ -86,7 +86,7 @@ else:
     elif status == "completed":
         st.success("✨ Synthesis Complete!")
         if os.path.exists(output_path):
-            with open(output_path, "r") as f:
+            with open(output_path, "r", encoding="utf-8", errors="replace") as f:
                 content = f.read()
             st.download_button("📥 Download Literature Review", content, file_name="literature_review.md")
     else:
