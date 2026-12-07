@@ -17,7 +17,7 @@ st.divider()
 st.sidebar.title("📚 Research History")
 sessions = []
 try:
-    sessions = requests.get("http://localhost:8000/sessions").json()
+    sessions = requests.get("http://localhost:8000/sessions", timeout=10).json()
 except: pass
 
 for s in sessions:
@@ -36,14 +36,14 @@ if st.session_state.get("session_id") is None:
     topic = st.text_input("Enter your research topic:", placeholder="e.g., Quantum Computing Trends 2026")
     if st.button("🚀 Initiate Mission"):
         if topic:
-            r = requests.post("http://localhost:8000/sessions", json={"topic": topic})
+            r = requests.post("http://localhost:8000/sessions", json={"topic": topic}, timeout=10)
             st.session_state.session_id = r.json()["id"]
             st.rerun()
         else:
             st.warning("Please enter a topic.")
 else:
     session_id = st.session_state.session_id
-    data = requests.get(f"http://localhost:8000/sessions/{session_id}").json()
+    data = requests.get(f"http://localhost:8000/sessions/{session_id}", timeout=10).json()
     status = data['status']
 
     st.header(f"Investigation: {data['topic']}")
