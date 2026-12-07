@@ -118,7 +118,7 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
             if session:
                 session.status = "completed"
                 if os.path.exists(output_file):
-                    with open(output_file, "r") as f:
+                    with open(output_file, "r", encoding="utf-8", errors="replace") as f:
                         content = f.read()
                     article = Article(session_id=session_id, content=content)
                     db.add(article)
