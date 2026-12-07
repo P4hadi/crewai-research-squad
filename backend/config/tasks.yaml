@@ -39,21 +39,38 @@ writing_task:
     Synthesize a master-level technical literature review on '{topic}'.
     CURRENT YEAR: 2026.
 
+    APPROVED SOURCES (your ONLY ground truth — base every claim on these):
+    {approved_sources}
+
     CONSTRAINTS:
-    1. WORD COUNT: Minimum 1,500 words. Be exhaustive and detailed.
+    1. WORD COUNT: 1,500 to 2,500 words. Be exhaustive and detailed. Do not pad with filler.
     2. STRUCTURE: Title, Abstract, Introduction, Historical Context, Deep Technical
        Analysis (partitioned by sub-topics), Comparative Evaluation, Industry Implications,
        Challenges & Strategic Roadmap, and a formal References section.
-    3. CITATIONS: Use formal inline citations for every factual claim.
-       STRICTLY use the live URLs provided in the 'Approved Sources' context for all citations.
-    4. TEMPORAL ACCURACY: You are writing in 2026. NEVER hallucinate 2022 dates.
-       Treat all incoming Tavily data as current (2026) intelligence.
-    5. DATA USAGE: Prioritize the provided approved sources for evidence and synthesis.
-       If sources are present, they are your primary ground truth for 2026.
-
-    Approved Sources for '{topic}':
-    {approved_sources}
+    3. STRICT GROUNDING: Every technical claim, benchmark, metric, named architecture, framework,
+       or date MUST be traceable to a specific approved source above. Never fall back on generic
+       textbook filler or your training data. If a source does not support a claim, omit the claim.
+    4. CITATIONS: Use inline Markdown citations of the form ([Source Name, Year](exact_url)) or
+       [N] linked to the References section in EVERY body section (Introduction, Deep Technical
+       Analysis, Comparative Evaluation, Industry Implications, Challenges). Never leave a section
+       uncited.
+    5. URL INTEGRITY: STRICTLY forbid inventing, modifying, or guessing URLs. Every URL in the
+       References section MUST be copied verbatim from {approved_sources}. Do not paraphrase,
+       shorten, or fabricate any URL.
+    6. TEMPORAL ACCURACY: You are writing in 2026. NEVER hallucinate 2022 dates. If a source's
+       publication year is older than 2026 (e.g., 2016 or 2024), cite its ACTUAL publication year —
+       never falsely relabel it as (2026). Treat all incoming Tavily data as current (2026) intelligence.
+    7. DEPTH: Include concrete data points, metrics, named architectures/frameworks, and at least
+       one comparative Markdown table where appropriate.
+    8. NO BOILERPLATE: Do not append a disclaimer note claiming sources were cited. The inline
+       citations speak for themselves.
+    9. SELF-AUDIT BEFORE OUTPUT: Before emitting the final Markdown, verify (a) no factual
+       contradictions exist across sections (especially dates), (b) every inline citation resolves
+       to a verbatim URL in {approved_sources}, and (c) no URL is invented or broken. Fix any
+       issue before outputting.
+    10. Output ONLY the markdown content.
   expected_output: >
-    A publication-ready, 1,500+ word academic markdown document about '{topic}' written in 2026.
-    Ensure deep analytical rigor, professional formatting, and accurate 2026 temporal context.
-    Output ONLY the markdown content.
+    A publication-ready, 1,500-2,500 word academic markdown document about '{topic}' written in 2026,
+    with inline citations in every body section, verbatim URLs from approved sources, accurate
+    temporal context (real publication years, never falsely (2026)), concrete metrics and named
+    frameworks, at least one comparative table, and no boilerplate disclaimers. Output ONLY the markdown content.
