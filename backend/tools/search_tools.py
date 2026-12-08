@@ -97,7 +97,7 @@ def _apify_scrape(url: str) -> str:
         content = first_item.get("markdown", "") or first_item.get("text", "") or first_item.get("content", "")
         if content:
             logger.info("[Hybrid Scraper] Apify extracted %d chars for %s.", len(content), url)
-            return content[:5000]
+            return content[:2500]
         else:
             logger.info("[Hybrid Scraper] Apify returned empty content.")
             return ""
@@ -131,7 +131,7 @@ def tavily_scraper(url: str) -> str:
                 tavily_content = results[0].get("raw_content", "") or results[0].get("content", "")
                 if tavily_content and len(tavily_content.strip()) >= 500:
                     logger.info("[Hybrid Scraper] Tavily extracted %d chars for %s.", len(tavily_content), url)
-                    return tavily_content[:5000]
+                    return tavily_content[:2500]
                 else:
                     logger.info("[Hybrid Scraper] Tavily returned thin/empty content (%d chars) for %s. Triggering Apify fallback...", len(tavily_content) if tavily_content else 0, url)
             else:

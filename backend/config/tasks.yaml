@@ -47,6 +47,10 @@ writing_task:
     2. STRUCTURE: Title, Abstract, Introduction, Historical Context, Deep Technical
        Analysis (partitioned by sub-topics), Comparative Evaluation, Industry Implications,
        Challenges & Strategic Roadmap, and a formal References section.
+    2b. ATX HEADINGS ONLY: Use ONLY ATX-style Markdown headings (#, ##, ###).
+       NEVER use Setext underlines (=== or ---) under a heading, and NEVER bold-wrap a title
+       (e.g., **Title**). Use '# ' for the document title and '## ' / '### ' for sections and
+       sub-sections so Streamlit renders the structure cleanly.
     3. STRICT GROUNDING: Every technical claim, benchmark, metric, named architecture, framework,
        or date MUST be traceable to a specific approved source above. Never fall back on generic
        textbook filler or your training data. If a source does not support a claim, omit the claim.

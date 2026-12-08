@@ -1,5 +1,6 @@
 from pydantic import BaseModel
 from typing import Optional, List
+from datetime import datetime
 
 class SessionCreate(BaseModel):
     topic: str
@@ -19,3 +20,5 @@ class SessionStatus(BaseModel):
     id: int
     topic: str
     status: str
+    created_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None

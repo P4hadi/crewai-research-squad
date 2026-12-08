@@ -16,6 +16,7 @@ class ResearchSession(Base):
     topic = Column(String, nullable=False)
     status = Column(String, default="pending")
     created_at = Column(DateTime, default=datetime.utcnow)
+    completed_at = Column(DateTime, nullable=True)
 
 class Source(Base):
     __tablename__ = "sources"
@@ -36,3 +37,9 @@ class Article(Base):
 async def init_db():
     async with async_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        # Graceful migration: add completed_at column to existing tables
+        from sqlalchemy import text
+        try:
+            await conn.execute(text("ALTER TABLE sessions ADD COLUMN completed_at DATETIME"))
+        except Exception:
+            pass  # Column already exists
