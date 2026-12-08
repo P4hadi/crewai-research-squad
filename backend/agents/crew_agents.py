@@ -73,6 +73,7 @@ class ResearchCrewAgents:
             allow_delegation=False,
             verbose=False,
             memory=False,
+            max_iter=3,
         )
 
     def reader(self) -> Agent:
@@ -85,6 +86,7 @@ class ResearchCrewAgents:
             allow_delegation=False,
             verbose=False,
             memory=False,
+            max_iter=3,
         )
 
     def critic(self) -> Agent:

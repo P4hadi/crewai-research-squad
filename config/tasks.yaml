@@ -17,7 +17,11 @@ writing_task:
     CURRENT YEAR: 2026.
     Follow this structure: Title, Executive Summary, Deep Dive Analysis, Practical
     Implementation / Use Cases, Challenges & Trade-offs, and Future Outlook.
-    The article must be 1,000 to 1,500 words long and use clean Markdown.
+    The article must be 1,500 to 2,500 words long and use clean Markdown.
+
+    ATX HEADINGS ONLY: Use ONLY ATX-style Markdown headings (#, ##, ###).
+    NEVER use Setext underlines (=== or ---) under a heading, and NEVER bold-wrap a title
+    (e.g., **Title**). Use '# ' for the document title and '## ' / '### ' for sections.
 
     STRICT TEMPORAL RULE: You are writing in 2026. Do NOT use 2022 dates.
     All citations must use the live URLs provided in the research dossier.
