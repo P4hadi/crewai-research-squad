@@ -15,13 +15,23 @@ writing_task:
     Using the research dossier provided by the research task, write a comprehensive
     technical article on {topic}.
     CURRENT YEAR: 2026.
-    Follow this structure: Title, Executive Summary, Deep Dive Analysis, Practical
-    Implementation / Use Cases, Challenges & Trade-offs, and Future Outlook.
-    The article must be 1,500 to 2,500 words long and use clean Markdown.
 
-    ATX HEADINGS ONLY: Use ONLY ATX-style Markdown headings (#, ##, ###).
-    NEVER use Setext underlines (=== or ---) under a heading, and NEVER bold-wrap a title
-    (e.g., **Title**). Use '# ' for the document title and '## ' / '### ' for sections.
+    REQUIRED STRUCTURE:
+    # {topic}
+    ## Abstract
+    ## Key Technical Trends & Findings
+    ## Comparative Analysis & Architecture Overview (Must include a Markdown Table)
+    ## Practical Challenges & Solutions
+    ## Strategic Conclusion
+    ## References
+
+    STRICT RULES:
+    1. WORD COUNT: 1,000 to 1,500 words.
+    2. NO META-SECTIONS: Never output "Source Verification", "Technical Excerpts", or "API Response" phrases.
+    3. INLINE CITATIONS: Use clickable Markdown links: ([Title](url)).
+    4. ATX HEADINGS ONLY: Use '#' for Title, '##' for main sections. No Setext underlines.
+    5. NO INVENTED METRICS: Do not invent percentages, timelines, or implementation metrics that are not explicitly stated in the approved sources. If a comparative table cell lacks data, write 'Not specified in sources' or omit the metric.
+    6. Output ONLY raw markdown.
 
     STRICT TEMPORAL RULE: You are writing in 2026. Do NOT use 2022 dates.
     All citations must use the live URLs provided in the research dossier.

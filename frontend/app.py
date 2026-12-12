@@ -2,6 +2,7 @@ import streamlit as st
 import requests
 import time
 import os
+import re
 from datetime import datetime, timezone
 
 st.set_page_config(
@@ -130,7 +131,9 @@ else:
         if status == "completed" and os.path.exists(output_path):
             with open(output_path, "r", encoding="utf-8", errors="replace") as f:
                 content = f.read()
-            word_count = len(content.split())
+            # Exclude raw URLs in References section from word count
+            body_only = re.split(r'\n#{2,3}\s*References', content, flags=re.IGNORECASE)[0]
+            word_count = len(re.sub(r'https?://\S+', '', body_only).split())
             st.markdown(f"📄 **{word_count} words**")
             st.download_button("📥 Download Literature Review", content, file_name="literature_review.md", use_container_width=True)
 
@@ -171,13 +174,23 @@ else:
     if status == "awaiting_approval":
         st.warning("⚖️ **Action Required**: Approve sources.")
         sources = requests.get(f"http://localhost:8000/sessions/{session_id}/sources", timeout=10).json()
-        approved_ids = []
-        for s in sources:
-            if st.checkbox(f"{s['title']} ({s['url']})", value=True, key=s['id']):
-                approved_ids.append(s['id'])
-        if st.button("🚀 Finalize & Synthesize", use_container_width=True):
-            requests.post(f"http://localhost:8000/sessions/{session_id}/approve", json={"approved_source_ids": approved_ids, "rejected_source_ids": []}, timeout=10)
-            st.rerun()
+        if not sources:
+            st.error("⚠️ No sources found. The search returned zero valid results. Please try a different topic.")
+        else:
+            approved_ids = []
+            for s in sources:
+                if st.checkbox(f"{s['title']} ({s['url']})", value=True, key=s['id']):
+                    approved_ids.append(s['id'])
+
+            c1, c2 = st.columns(2)
+            with c1:
+                if st.button("🚀 Finalize & Synthesize", use_container_width=True):
+                    requests.post(f"http://localhost:8000/sessions/{session_id}/approve", json={"approved_source_ids": approved_ids, "rejected_source_ids": []}, timeout=10)
+                    st.rerun()
+            with c2:
+                if st.button("🔄 Reload / Search Different Sources", use_container_width=True):
+                    requests.post(f"http://localhost:8000/sessions/{session_id}/reload", timeout=10)
+                    st.rerun()
     elif status not in ("completed", "failed"):
         time.sleep(5)
         st.rerun()

@@ -13,6 +13,19 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# Registry of verified search URLs to prevent hallucinations (maps url -> title)
+VERIFIED_SEARCH_SOURCES = {}
+VERIFIED_SEARCH_URLS = set()
+
+# URLs/domains excluded by a Reload Sources action so re-runs return different sites
+EXCLUDED_SEARCH_URLS = set()
+EXCLUDED_SEARCH_DOMAINS = set()
+
+def clear_verified_sources():
+    global VERIFIED_SEARCH_SOURCES, VERIFIED_SEARCH_URLS
+    VERIFIED_SEARCH_SOURCES.clear()
+    VERIFIED_SEARCH_URLS.clear()
+
 @tool("Tavily AI Search")
 @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
 def tavily_search(query: str) -> str:
@@ -26,9 +39,11 @@ def tavily_search(query: str) -> str:
         "api_key": api_key,
         "query": query,
         "search_depth": "advanced",
-        "max_results": 5,
+        "max_results": 10,
         "include_answer": True
     }
+    if EXCLUDED_SEARCH_URLS:
+        payload["exclude_domains"] = sorted(EXCLUDED_SEARCH_DOMAINS)
 
     try:
         response = requests.post(url, json=payload, timeout=15)
@@ -45,7 +60,15 @@ def tavily_search(query: str) -> str:
         for i, item in enumerate(data.get("results", []), start=1):
             title = item.get("title", "No Title")
             source_url = item.get("url", "")
-            content = item.get("content", "No content available.")
+            snippet = item.get("content", "No content available.")
+            # Register verified URL and title/snippet mapping (skip excluded URLs/domains)
+            _base_domain = source_url.split('#')[0]
+            import re as _re
+            _domain = _re.sub(r'https?://', '', _base_domain).split('/')[0].replace('www.', '')
+            if source_url.startswith("http") and source_url not in EXCLUDED_SEARCH_URLS and _domain not in EXCLUDED_SEARCH_DOMAINS:
+                VERIFIED_SEARCH_URLS.add(source_url)
+                VERIFIED_SEARCH_SOURCES[source_url] = {"title": title, "snippet": snippet}
+            content = snippet
             formatted_results.append(
                 f"### Result {i}: {title}\n- **URL:** {source_url}\n- **Content:** {content}\n"
             )

@@ -1,0 +1,34 @@
+report_writing_task:
+  description: >
+    Synthesize a definitive, 1,000+ word master-level technical literature review on '{topic}'.
+    CURRENT YEAR: 2026.
+
+    APPROVED SOURCES (your ONLY ground truth - base every claim on these):
+    {approved_sources}
+
+    WRITING WORKFLOW (CRITICAL):
+    1. EXHAUSTIVE DRAFTING: This is a high-altitude project. You MUST exceed 900 words of substantive prose (target 900-1,200 words).
+       Do not summarize; DIVE DEEP. For each section, write at least 2 to 3 expansive, analytical paragraphs.
+       If the provided sources are short, synthesize deep technical implications, broader societal context,
+       and logical future projections based on the evidence. Expand on "how" and "why" rather than just "what".
+    2. REQUIRED STRUCTURE (Follow strictly):
+       # {topic}
+       ## Abstract (Dense technical summary, ~100-150 words)
+       ## Key Technical Trends & Empirical Findings (~250-300 words, min 2-3 paragraphs)
+       ## Deep Architecture Analysis & Comparative Overview (~250-300 words, min 2-3 paragraphs + Table)
+       ## Implementation Challenges & Practical Solutions (~150-200 words, min 2 paragraphs)
+       ## Strategic Conclusion & Future Outlook (~150 words, min 2 paragraphs)
+       ## References (STOP the body before this heading. Python will append it.)
+    3. STRICT GROUNDING: Every technical claim must cite an approved source using ONLY the number in brackets, e.g., [1].
+       FORBIDDEN: Do NOT include website titles, author names, publication titles, or URLs inside the body paragraphs.
+       USE ONLY THE NUMBER: [1], [2], etc.
+    4. NO INVENTIONS: Never invent metrics, percentages, timelines (e.g. '6-12 months'), or figures
+       not explicitly stated in {approved_sources}. Use "Not specified in sources" for missing table data.
+    5. NO META-LEAKS: No "Source Verification", "Technical Excerpts", "API Response", or "According to sources" filler. Write pure academic text.
+    6. ATX HEADINGS ONLY: Use '#' for Title, '##' for sections. No Setext '==='/'---' underlines and no '**Bold Title**' pseudo-headings.
+    7. Output ONLY raw markdown, and STOP the body before the References heading (Python appends a deterministic ## References section).
+  expected_output: >
+    A publication-ready, 900-1,200 word academic markdown document about '{topic}'
+    written with 2026 temporal accuracy, featuring deep technical synthesis,
+    at least one comparative table, numbered [1]/[2] citations grounded in {approved_sources},
+    and NO References section (Python appends it deterministically).
