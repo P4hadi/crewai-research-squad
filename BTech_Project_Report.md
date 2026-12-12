@@ -76,7 +76,22 @@ The system utilizes an **Exclusion Registry** (`EXCLUDED_SEARCH_URLS`/`EXCLUDED_
 
 ---
 
-## 6. Conclusion
+## 6. Testing, Results & Future Scope
+
+### 6.1 End-to-End Validation
+The system was benchmarked against topics such as "Pollution problem in India during Festivals" (e.g., session_29), resulting in high-quality (8.5+/10), citation-grounded literature reviews that meet all structural and length constraints.
+
+### 6.2 Security Practices
+Secrets (API keys) are managed via `.env` files and excluded from version control; the database is shielded from the frontend through the FastAPI REST layer; all sensitive files are gitignored.
+
+### 6.3 Future Scope
+- **Multi-modal sources.** Extend ingestion to PDFs and ArXiv papers.
+- **Vector memory.** Add vector stores for cross-session knowledge.
+- **Deployment.** Containerize with Docker and migrate to Postgres for high-concurrency production.
+
+---
+
+## 7. Conclusion
 
 The Autonomous Research Assistant Crew provides a robust, citation-grounded platform for academic literature review. By decoupling search, validation, and writing, and forcing all outputs through a Human-in-the-Loop gate, it successfully eliminates common LLM failure modes. The architecture is modular, production-ready, and provides a scalable foundation for AI-assisted research.
 

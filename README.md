@@ -121,6 +121,19 @@ Open your browser at `http://localhost:8501` to start a research session.
 
 ---
 
+## 🐳 Running with Docker
+
+You can run the full application stack (FastAPI + Streamlit) using Docker Compose:
+
+```bash
+docker-compose up --build
+```
+
+- The dashboard will be available at `http://localhost:8501`.
+- The `output/` directory and `research.db` are persisted in your local workspace via volumes.
+
+---
+
 ## 📸 Screenshots & UI Preview
 
 *(Place your Streamlit dashboard screenshots here)*
