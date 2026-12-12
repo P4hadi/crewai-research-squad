@@ -44,25 +44,13 @@ class HierarchicalResearchCrew:
         return crew.kickoff(inputs={"topic": topic})
 
     def run_writing_phase(self, topic: str, approved_sources: str, output_file: str) -> Any:
-        """Runs the Writer agent using approved sources."""
+        """Runs the Writer agent using the dedicated report_writing_task from report_writing.yaml."""
         writer = self.agents_factory.writer()
-
-        # We use the factory to create the writing task.
-        # CrewAI automatically handles filling {topic} and {approved_sources}
-        # from the inputs dictionary passed to kickoff().
-        from crewai import Task
-
-        task_config = self.tasks_factory.config["writing_task"]
-        t_writing = Task(
-            description=task_config["description"],
-            expected_output=task_config["expected_output"],
-            agent=writer,
-            output_file=output_file,
-        )
+        t_report = self.tasks_factory.report_writing_task(writer, output_file)
 
         crew = Crew(
             agents=[writer],
-            tasks=[t_writing],
+            tasks=[t_report],
             process=Process.sequential,
             verbose=True,
             memory=False,

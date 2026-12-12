@@ -2,6 +2,11 @@ planning_task:
   description: >
     Analyze the specific research topic: '{topic}'. Formulate a structured research plan comprising
     3 to 5 core sub-topics, specific search queries focusing only on '{topic}', and evaluation criteria.
+    DISAMBIGUATION (CRITICAL): Preserve proper nouns, brand names, and compound technical terms
+    exactly as written in '{topic}' as a single quoted phrase in every search query (e.g. keep
+    "CrewAI" together in quotes). NEVER split a compound term into separate generic words
+    (e.g. never split "CrewAI" into "crew" + "AI"). Add a disambiguating context word taken from
+    the topic (e.g. framework, software, multi-agent system) so homonyms are excluded.
   expected_output: >
     A structured research plan for '{topic}' in Markdown containing sub-questions,
     targeted search strings, and analytical goals.
@@ -11,6 +16,9 @@ search_task:
     Using the research plan, execute targeted web searches on '{topic}' to gather
     candidate authoritative URLs, technical papers, and empirical benchmark sources.
     Strictly focus on the topic '{topic}' and avoid disjointed topics.
+    DISAMBIGUATION: Keep proper nouns, brand names, and compound technical terms together
+    in quotes as one phrase (e.g. "CrewAI"). Never search the generic split words separately
+    (e.g. never "crew" + "AI" alone, which returns airline-crew pages).
   expected_output: >
     A list of candidate sources with titles, URLs, and initial query context for '{topic}'.
 
@@ -25,7 +33,11 @@ reading_task:
 critic_task:
   description: >
     Audit all extracted sources and factual claims for '{topic}'.
-    Task: Review extracted data and sources. Retain all sources that provide any relevant
+    RELEVANCE GATE (CRITICAL): REJECT any source whose subject matter does not match the
+    core topic '{topic}' — even if it shares individual words with the topic. A homonym or
+    shared keyword is not relevance (e.g. for the CrewAI framework topic, reject airline
+    crew, crew-change travel, and moving-company articles; approve only multi-agent /
+    LLM-orchestration framework content). Retain all sources that provide relevant
     technical data, code snippets, or factual evidence related to '{topic}'.
     Operate under the context that the current year is 2026.
     Do not enforce strict source 'prestige'—focus on data utility for the research report.
@@ -42,39 +54,24 @@ writing_task:
     APPROVED SOURCES (your ONLY ground truth — base every claim on these):
     {approved_sources}
 
-    CONSTRAINTS:
-    1. WORD COUNT: 1,500 to 2,500 words. Be exhaustive and detailed. Do not pad with filler.
-    2. STRUCTURE: Title, Abstract, Introduction, Historical Context, Deep Technical
-       Analysis (partitioned by sub-topics), Comparative Evaluation, Industry Implications,
-       Challenges & Strategic Roadmap, and a formal References section.
-    2b. ATX HEADINGS ONLY: Use ONLY ATX-style Markdown headings (#, ##, ###).
-       NEVER use Setext underlines (=== or ---) under a heading, and NEVER bold-wrap a title
-       (e.g., **Title**). Use '# ' for the document title and '## ' / '### ' for sections and
-       sub-sections so Streamlit renders the structure cleanly.
-    3. STRICT GROUNDING: Every technical claim, benchmark, metric, named architecture, framework,
-       or date MUST be traceable to a specific approved source above. Never fall back on generic
-       textbook filler or your training data. If a source does not support a claim, omit the claim.
-    4. CITATIONS: Use inline Markdown citations of the form ([Source Name, Year](exact_url)) or
-       [N] linked to the References section in EVERY body section (Introduction, Deep Technical
-       Analysis, Comparative Evaluation, Industry Implications, Challenges). Never leave a section
-       uncited.
-    5. URL INTEGRITY: STRICTLY forbid inventing, modifying, or guessing URLs. Every URL in the
-       References section MUST be copied verbatim from {approved_sources}. Do not paraphrase,
-       shorten, or fabricate any URL.
-    6. TEMPORAL ACCURACY: You are writing in 2026. NEVER hallucinate 2022 dates. If a source's
-       publication year is older than 2026 (e.g., 2016 or 2024), cite its ACTUAL publication year —
-       never falsely relabel it as (2026). Treat all incoming Tavily data as current (2026) intelligence.
-    7. DEPTH: Include concrete data points, metrics, named architectures/frameworks, and at least
-       one comparative Markdown table where appropriate.
-    8. NO BOILERPLATE: Do not append a disclaimer note claiming sources were cited. The inline
-       citations speak for themselves.
-    9. SELF-AUDIT BEFORE OUTPUT: Before emitting the final Markdown, verify (a) no factual
-       contradictions exist across sections (especially dates), (b) every inline citation resolves
-       to a verbatim URL in {approved_sources}, and (c) no URL is invented or broken. Fix any
-       issue before outputting.
-    10. Output ONLY the markdown content.
+    CONSTRAINTS (OPTIMIZED FOR LOCAL LLMS):
+    1. WORD COUNT: 1,000 to 1,500 words. Keep prose dense, informative, and objective. Avoid phrase repetition.
+    2. REQUIRED STRUCTURE (Follow strictly):
+       # {topic}
+       ## Abstract
+       ## Key Technical Trends & Findings
+       ## Comparative Analysis & Architecture Overview (Must include a Markdown Table)
+       ## Practical Challenges & Solutions
+       ## Strategic Conclusion
+       ## References
+    3. NO META SECTIONS: NEVER output sections titled "Source Verification", "Technical Excerpts",
+       or phrases like "API Response" or "According to the API". Write pure academic text.
+    4. STRICT GROUNDING: Every claim must cite an approved source.
+    5. INLINE CITATIONS: Use clickable Markdown links in the format: ([Source Title](exact_url)) in the body text.
+    6. URL INTEGRITY: Every URL in the References section MUST be copied verbatim from {approved_sources}.
+    7. TEMPORAL ACCURACY: The current year is 2026. Do NOT invent 2022 dates out of habit.
+    8. NO INVENTED METRICS (CRITICAL): Never invent metrics, percentages, timelines, durations, or figures (e.g. "Implementation Time", "up to 20%", "6-12 months") that are not explicitly stated in {approved_sources}. Choose table columns only from attributes actually discussed in the sources. Where a cell has no supporting data, write "Not specified in sources" instead of guessing.
+    9. Output ONLY the final markdown content.
   expected_output: >
-    A publication-ready, 1,500-2,500 word academic markdown document about '{topic}' written in 2026,
-    with inline citations in every body section, verbatim URLs from approved sources, accurate
-    temporal context (real publication years, never falsely (2026)), concrete metrics and named
-    frameworks, at least one comparative table, and no boilerplate disclaimers. Output ONLY the markdown content.
+    A publication-ready, 1,000-1,500 word academic markdown document about '{topic}' written in 2026,
+    using pure ATX headings, inline clickable links, a markdown table, and NO internal meta-leaks.

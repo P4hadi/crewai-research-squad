@@ -27,7 +27,7 @@ def get_configured_llm() -> LLM:
     elif provider == "ollama":
         model = os.getenv("OLLAMA_MODEL", "ollama/llama3.1:8b")
         base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-        return LLM(model=model, base_url=base_url, temperature=0.3)
+        return LLM(model=model, base_url=base_url, temperature=0.3, frequency_penalty=0.3, max_tokens=4096)
 
     raise ValueError(f"Unsupported LLM provider '{provider}'.")
 

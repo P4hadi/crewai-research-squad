@@ -1,7 +1,9 @@
 from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
+from sqlalchemy import delete
 from .database_async import AsyncSessionLocal, init_db, ResearchSession, Source, Article
+from backend.tools.search_tools import VERIFIED_SEARCH_URLS, VERIFIED_SEARCH_SOURCES, EXCLUDED_SEARCH_URLS, EXCLUDED_SEARCH_DOMAINS
 from datetime import datetime, timezone
 from .models import SessionCreate, SourceResponse, SourceApprove, SessionStatus
 from .crew import HierarchicalResearchCrew
@@ -40,7 +42,8 @@ def _doi_to_url(block: str) -> str:
     return ""
 
 
-def parse_dossier_to_sources(session_id: int, result_str: str) -> list[Source]:
+def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: set | None = None) -> list[Source]:
+    excluded_urls = excluded_urls or set()
     sources = []
     if not result_str or not result_str.strip():
         return [
@@ -55,6 +58,7 @@ def parse_dossier_to_sources(session_id: int, result_str: str) -> list[Source]:
 
     blocks = re.split(r'\n(?=###|\d+\.|\*\*Source:?\*\*)', result_str)
 
+    seen_domains = set()
     for block in blocks:
         block = block.strip()
         if not block:
@@ -63,14 +67,31 @@ def parse_dossier_to_sources(session_id: int, result_str: str) -> list[Source]:
         url_match = re.search(r'https?://[^\s\)]+', block)
         url = url_match.group(0) if url_match else _doi_to_url(block)
         if not url:
-            # Skip blocks with no real URL and no DOI — cannot be cited verbatim
             continue
 
-        lines = [l.strip() for l in block.split('\n') if l.strip()]
-        if not lines:
+        # Enforce whitelist: only accept URLs registered by Tavily or doi.org links
+        if url not in VERIFIED_SEARCH_SOURCES and not url.startswith("https://doi.org/"):
             continue
-        first_line = re.sub(r'^[#* \-\d\.]+', '', lines[0]).strip()
-        title = first_line[:120] if first_line else "Verified Research Source"
+
+        # Exclude URLs/domains rejected by a Reload Sources action
+        if url in excluded_urls or url in EXCLUDED_SEARCH_URLS:
+            continue
+
+        # Dedupe by base domain (ignore #fragment and path)
+        base = re.sub(r'https?://', '', url).split('/')[0].replace('www.', '').split('#')[0]
+        if base in seen_domains or base in EXCLUDED_SEARCH_DOMAINS:
+            continue
+        seen_domains.add(base)
+
+        # Use verified title from source map
+        meta = VERIFIED_SEARCH_SOURCES.get(url, {})
+        if isinstance(meta, dict):
+            title = meta.get("title", "Verified Source")
+        else:
+            title = meta if meta else "Verified Source"
+        if not title or title == "Verified Source":
+            domain = base
+            title = domain.capitalize()
 
         snippet = block[:1000]
         sources.append(Source(
@@ -81,6 +102,28 @@ def parse_dossier_to_sources(session_id: int, result_str: str) -> list[Source]:
             status="pending"
         ))
 
+    # Supplement from registry if fewer than 3 distinct verified sources
+    if len(sources) < 3 and VERIFIED_SEARCH_SOURCES:
+        for v_url, v_meta in list(VERIFIED_SEARCH_SOURCES.items()):
+            if len(sources) >= 5:
+                break
+            v_base = re.sub(r'https?://', '', v_url).split('/')[0].replace('www.', '').split('#')[0]
+            if v_base in seen_domains or v_base in EXCLUDED_SEARCH_DOMAINS or v_url in EXCLUDED_SEARCH_URLS:
+                continue
+            seen_domains.add(v_base)
+            if isinstance(v_meta, dict):
+                v_title = v_meta.get("title", v_base.capitalize())
+            else:
+                v_title = v_meta if v_meta else v_base.capitalize()
+            sources.append(Source(
+                session_id=session_id,
+                title=v_title,
+                url=v_url,
+                snippet=(v_meta.get("snippet", "") if isinstance(v_meta, dict) else "") or "Extracted from verified Tavily search result index.",
+                status="pending"
+            ))
+
+    # Fallback if no valid whitelisted URLs found
     if not sources:
         sources.append(Source(
             session_id=session_id,
@@ -103,7 +146,7 @@ async def run_research_phase_task(session_id: int, topic: str):
 
             try:
                 raw_text = str(result)
-                sources = parse_dossier_to_sources(session_id, raw_text)
+                sources = parse_dossier_to_sources(session_id, raw_text, excluded_urls=EXCLUDED_SEARCH_URLS)
                 db.add_all(sources)
                 await db.commit()
             except Exception as e:
@@ -126,17 +169,63 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
             crew = HierarchicalResearchCrew(Path(__file__).resolve().parent.parent, llm=shared_llm)
             output_file = str(Path(__file__).resolve().parent.parent / "output" / f"session_{session_id}.md")
 
-            # Never pass the placeholder URL to the Writer — only real, citable URLs
-            citable_sources = [
-                s for s in approved_sources_data
-                if s.get("url") and s["url"].startswith("http") and PLACEHOLDER_URL not in s["url"]
-            ]
+            # Ensure VERIFIED_SEARCH_SOURCES is populated from previous research step
+            # If not, use the approved_sources_data directly for title fallback
+            citable_sources = []
+            for i, s in enumerate(approved_sources_data, 1):
+                url = s.get("url", "").split("#")[0]
+                if url and url.startswith("http") and PLACEHOLDER_URL not in url:
+                    # Prefer verified source title (registry now stores dicts), fallback to original
+                    s["citation_num"] = i
+                    meta = VERIFIED_SEARCH_SOURCES.get(url, s.get("title", "Verified Source"))
+                    if isinstance(meta, dict):
+                        s["title"] = meta.get("title", s.get("title", "Verified Source"))
+                    else:
+                        s["title"] = meta if meta else s.get("title", "Verified Source")
+                    if not s["title"] or s["title"] == "Verified Source":
+                         domain = re.sub(r'https?://', '', url).split('/')[0].replace('www.', '')
+                         s["title"] = domain.capitalize()
+                    citable_sources.append(s)
+
             sources_str = "\n".join([
-                f"- **{s['title']}**: {s['snippet']}\n  URL: {s['url']}"
+                f"[{s['citation_num']}] **{s['title']}**\n    URL: {s['url']}"
                 for s in citable_sources
             ]) or "No citable sources with real URLs were approved."
 
             await asyncio.to_thread(crew.run_writing_phase, topic, sources_str, output_file)
+
+            # Deterministically format the References section in Python using approved sources
+            if os.path.exists(output_file):
+                with open(output_file, "r", encoding="utf-8", errors="replace") as f:
+                    content = f.read()
+
+                # Clean markdown: strip leading/trailing fences or whitespace
+                content = content.strip()
+                content = re.sub(r'^```(?:markdown)?\s*', '', content)
+                content = re.sub(r'\s*```$', '', content)
+                content = content.lstrip()
+
+                # Strip out any hallucinated References section (ATX, Setext, bold, italic, or plain) — also catches empty "## References" because \s* consumes trailing whitespace/newlines
+                clean_body = re.split(r'\n(?:\#{1,4}\s*|\*{1,2})?References(?:\*{1,2})?\s*(\n|$)', content, flags=re.IGNORECASE)[0].strip()
+                # Extra safety guard: strip any trailing bracketed reference list like "\n[1] ..." or meta note
+                clean_body = re.sub(r'\n\s*\[1\]\s+.*$', '', clean_body, flags=re.IGNORECASE | re.DOTALL).strip()
+                clean_body = re.sub(r'\n\s*Note:.*$', '', clean_body, flags=re.IGNORECASE | re.DOTALL).strip()
+
+                # Build clean, deterministic IEEE-style References section from actual approved sources
+                ref_lines = ["\n\n## References\n"]
+                for s in citable_sources:
+                    title = s.get("title", "Verified Source").strip()
+                    url = s.get("url", "").strip()
+                    num = s.get("citation_num", 1)
+                    if url and url.startswith("http"):
+                        ref_lines.append(f"{num}. [{title}]({url})")
+
+                if len(ref_lines) == 1:
+                    ref_lines.append("- No external sources approved.")
+
+                final_content = clean_body + "\n" + "\n".join(ref_lines) + "\n"
+                with open(output_file, "w", encoding="utf-8") as f:
+                    f.write(final_content)
 
             session = await db.get(ResearchSession, session_id)
             if session:
@@ -184,6 +273,32 @@ async def get_sources(session_id: int, db: AsyncSession = Depends(get_db)):
 async def list_sessions(db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(ResearchSession).order_by(ResearchSession.created_at.desc()))
     return result.scalars().all()
+
+@app.post("/sessions/{session_id}/reload")
+async def reload_session(session_id: int, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db)):
+    # 1. Collect all sources currently in the session to exclude
+    existing_sources = await db.execute(select(Source).filter(Source.session_id == session_id))
+    sources = existing_sources.scalars().all()
+    for s in sources:
+        EXCLUDED_SEARCH_URLS.add(s.url)
+        base = re.sub(r'https?://', '', s.url).split('/')[0].replace('www.', '').split('#')[0]
+        EXCLUDED_SEARCH_DOMAINS.add(base)
+
+    # 2. Reset session status and delete old sources/articles
+    session = await db.get(ResearchSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    session.status = "researching"
+
+    # Clean up DB records for this session
+    await db.execute(delete(Source).where(Source.session_id == session_id))
+    await db.execute(delete(Article).where(Article.session_id == session_id))
+    await db.commit()
+
+    # 3. Trigger research again
+    background_tasks.add_task(run_research_phase_task, session_id, session.topic)
+    return {"status": "reloading"}
 
 @app.post("/sessions/{session_id}/approve")
 async def approve_sources(session_id: int, data: SourceApprove, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db)):
