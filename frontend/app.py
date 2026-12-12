@@ -55,11 +55,14 @@ st.markdown("""
 st.title("🤖 Autonomous Research Assistant Crew")
 st.divider()
 
+# Backend configuration
+BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000")
+
 # Sidebar for session history
 st.sidebar.title("📚 Research History")
 sessions = []
 try:
-    sessions = requests.get("http://localhost:8000/sessions", timeout=10).json()
+    sessions = requests.get(f"{BACKEND_URL}/sessions", timeout=10).json()
 except Exception:
     pass
 
@@ -79,14 +82,14 @@ if st.session_state.get("session_id") is None:
     topic = st.text_input("Enter your research topic:", placeholder="e.g., Quantum Computing Trends 2026")
     if st.button("🚀 Initiate Mission"):
         if topic:
-            r = requests.post("http://localhost:8000/sessions", json={"topic": topic}, timeout=10)
+            r = requests.post(f"{BACKEND_URL}/sessions", json={"topic": topic}, timeout=10)
             st.session_state.session_id = r.json()["id"]
             st.rerun()
         else:
             st.warning("Please enter a topic.")
 else:
     session_id = st.session_state.session_id
-    data = requests.get(f"http://localhost:8000/sessions/{session_id}", timeout=10).json()
+    data = requests.get(f"{BACKEND_URL}/sessions/{session_id}", timeout=10).json()
     status = data['status']
 
     st.header(f"Investigation: {data['topic']}")
@@ -173,7 +176,7 @@ else:
 
     if status == "awaiting_approval":
         st.warning("⚖️ **Action Required**: Approve sources.")
-        sources = requests.get(f"http://localhost:8000/sessions/{session_id}/sources", timeout=10).json()
+        sources = requests.get(f"{BACKEND_URL}/sessions/{session_id}/sources", timeout=10).json()
         if not sources:
             st.error("⚠️ No sources found. The search returned zero valid results. Please try a different topic.")
         else:
@@ -185,11 +188,11 @@ else:
             c1, c2 = st.columns(2)
             with c1:
                 if st.button("🚀 Finalize & Synthesize", use_container_width=True):
-                    requests.post(f"http://localhost:8000/sessions/{session_id}/approve", json={"approved_source_ids": approved_ids, "rejected_source_ids": []}, timeout=10)
+                    requests.post(f"{BACKEND_URL}/sessions/{session_id}/approve", json={"approved_source_ids": approved_ids, "rejected_source_ids": []}, timeout=10)
                     st.rerun()
             with c2:
                 if st.button("🔄 Reload / Search Different Sources", use_container_width=True):
-                    requests.post(f"http://localhost:8000/sessions/{session_id}/reload", timeout=10)
+                    requests.post(f"{BACKEND_URL}/sessions/{session_id}/reload", timeout=10)
                     st.rerun()
     elif status not in ("completed", "failed"):
         time.sleep(5)
