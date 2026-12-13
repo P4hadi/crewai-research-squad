@@ -17,6 +17,8 @@ class ResearchSession(Base):
     status = Column(String, default="pending")
     created_at = Column(DateTime, default=datetime.utcnow)
     completed_at = Column(DateTime, nullable=True)
+    special_instructions = Column(Text, nullable=True)
+    final_report = Column(Text, nullable=True)
 
 class Source(Base):
     __tablename__ = "sources"
@@ -37,9 +39,17 @@ class Article(Base):
 async def init_db():
     async with async_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-        # Graceful migration: add completed_at column to existing tables
+        # Graceful migration: add columns to existing tables
         from sqlalchemy import text
         try:
             await conn.execute(text("ALTER TABLE sessions ADD COLUMN completed_at DATETIME"))
+        except Exception:
+            pass
+        try:
+            await conn.execute(text("ALTER TABLE sessions ADD COLUMN special_instructions TEXT"))
+        except Exception:
+            pass  # Column already exists
+        try:
+            await conn.execute(text("ALTER TABLE sessions ADD COLUMN final_report TEXT"))
         except Exception:
             pass  # Column already exists

@@ -26,13 +26,14 @@ def get_configured_llm() -> LLM:
             raise ValueError("GEMINI_API_KEY is missing from environment")
         _SHARED_LLM = LLM(model=model, api_key=api_key, temperature=0.3)
     elif provider == "groq":
-        model = os.getenv("GROQ_MODEL", "groq/llama-3.3-70b-versatile")
+        model = os.getenv("GROQ_MODEL", "groq/openai/gpt-oss-20b")
         api_key = os.getenv("GROQ_API_KEY")
         _SHARED_LLM = LLM(
             model=model,
             api_key=api_key,
             temperature=0.3,
-            max_tokens=4096
+            max_tokens=4096,
+            num_retries=3,
         )
     elif provider == "ollama":
         model = os.getenv("OLLAMA_MODEL", "ollama/llama3.1:8b")

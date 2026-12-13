@@ -1,0 +1,12 @@
+venv/
+research.db
+output/
+.git/
+__pycache__/
+*.pyc
+*.pyo
+.env
+.claude/
+memory/
+.ipynb_checkpoints/
+*.log

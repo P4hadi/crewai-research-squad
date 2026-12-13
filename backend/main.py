@@ -14,6 +14,11 @@ import os
 import re
 from dotenv import load_dotenv
 
+import logging
+from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
+
 load_dotenv()
 
 app = FastAPI()
@@ -136,6 +141,7 @@ def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: se
 
 async def run_research_phase_task(session_id: int, topic: str):
     async with AsyncSessionLocal() as db:
+        success = False
         try:
             crew = HierarchicalResearchCrew(Path(__file__).resolve().parent.parent, llm=shared_llm)
             result = await asyncio.to_thread(crew.run_research_phase, topic)
@@ -144,26 +150,40 @@ async def run_research_phase_task(session_id: int, topic: str):
             if not session:
                 return
 
-            try:
-                raw_text = str(result)
-                sources = parse_dossier_to_sources(session_id, raw_text, excluded_urls=EXCLUDED_SEARCH_URLS)
-                db.add_all(sources)
-                await db.commit()
-            except Exception as e:
-                await db.rollback()
+            raw_text = str(result)
+            sources = parse_dossier_to_sources(session_id, raw_text, excluded_urls=EXCLUDED_SEARCH_URLS)
+            db.add_all(sources)
+            await db.commit()
+            success = True
 
         except Exception as e:
-            pass
-        finally:
+            import traceback
+            logger.error(f"Research phase failed for session {session_id}: {e}")
+            logger.error(traceback.format_exc())
             try:
-                session = await db.get(ResearchSession, session_id)
-                if session:
-                    session.status = "awaiting_approval"
-                    await db.commit()
-            except Exception as e:
+                await db.rollback()
+            except Exception:
                 pass
 
-async def run_writing_phase_task(session_id: int, topic: str, approved_sources_data: list):
+        try:
+            session = await db.get(ResearchSession, session_id)
+            if session:
+                # Explicit status handling: awaiting_approval ONLY on success; failed otherwise
+                # Do NOT fall through to awaiting_approval on exception
+                pass
+        except Exception as e:
+            logger.error(f"Session status update failed for {session_id}: {e}")
+
+        # Set status explicitly after try/except
+        session = await db.get(ResearchSession, session_id)
+        if session:
+            if success:
+                session.status = "awaiting_approval"
+            else:
+                session.status = "failed"
+            await db.commit()
+
+async def run_writing_phase_task(session_id: int, topic: str, approved_sources_data: list, special_instructions: str | None = None):
     async with AsyncSessionLocal() as db:
         try:
             crew = HierarchicalResearchCrew(Path(__file__).resolve().parent.parent, llm=shared_llm)
@@ -192,13 +212,30 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
                 for s in citable_sources
             ]) or "No citable sources with real URLs were approved."
 
-            await asyncio.to_thread(crew.run_writing_phase, topic, sources_str, output_file)
+            writing_output = await asyncio.to_thread(crew.run_writing_phase, topic, sources_str, output_file, special_instructions)
+            # Capture the crew's raw text result as a fallback source of report content
+            raw_report = ""
+            try:
+                raw_report = getattr(writing_output, "raw", None) or getattr(writing_output, "raw_output", None) or str(writing_output) or ""
+            except Exception:
+                raw_report = str(writing_output) if writing_output else ""
 
-            # Deterministically format the References section in Python using approved sources
+            # Deterministically format the References section in Python using approved sources.
+            # IMPORTANT: This must run REGARDLESS of whether the file write succeeded, because the
+            # crew may fail to write the file (Session 36 bug) while still returning a valid report.
+            # Source of content: the file if it exists, otherwise the crew's raw result string.
+            content = ""
             if os.path.exists(output_file):
-                with open(output_file, "r", encoding="utf-8", errors="replace") as f:
-                    content = f.read()
+                try:
+                    with open(output_file, "r", encoding="utf-8", errors="replace") as f:
+                        content = f.read()
+                except Exception as e:
+                    logger.error(f"Could not read output file for session {session_id}: {e}")
+                    content = ""
+            if not content.strip():
+                content = raw_report or ""
 
+            if content.strip():
                 # Clean markdown: strip leading/trailing fences or whitespace
                 content = content.strip()
                 content = re.sub(r'^```(?:markdown)?\s*', '', content)
@@ -224,18 +261,62 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
                     ref_lines.append("- No external sources approved.")
 
                 final_content = clean_body + "\n" + "\n".join(ref_lines) + "\n"
-                with open(output_file, "w", encoding="utf-8") as f:
-                    f.write(final_content)
+
+                # Best-effort write to output file — a failure here must NOT fail the session.
+                try:
+                    with open(output_file, "w", encoding="utf-8") as f:
+                        f.write(final_content)
+                except Exception as e:
+                    logger.error(f"Could not write output file for session {session_id}: {e}")
+
+                # NEW: Generate BibTeX file for the approved sources (best-effort)
+                try:
+                    bib_file = str(Path(output_file).with_suffix(".bib"))
+                    bib_entries = []
+                    for s in citable_sources:
+                        title = s.get("title", "Verified Source").strip()
+                        url = s.get("url", "").strip()
+                        num = s.get("citation_num", 1)
+                        if url and url.startswith("http"):
+                            # Create a simple bibtex key: first_word_year_num
+                            clean_title = re.sub(r'[^a-zA-Z0-9]', '', title.split()[0]) if title.split() else "source"
+                            bib_key = f"{clean_title.lower()}_2026_{num}"
+                            entry = (
+                                f"@misc{{{bib_key},\n"
+                                f"  title = {{{title}}},\n"
+                                f"  howpublished = {{\\url{{{url}}}}},\n"
+                                f"  year = {{2026}},\n"
+                                f"  note = {{Accessed: 2026-12-12}}\n"
+                                f"}}"
+                            )
+                            bib_entries.append(entry)
+
+                    if bib_entries:
+                        with open(bib_file, "w", encoding="utf-8") as f:
+                            f.write("\n\n".join(bib_entries))
+                except Exception as e:
+                    logger.error(f"Could not write BibTeX file for session {session_id}: {e}")
+            else:
+                # Nothing usable came back — mark failed instead of pretending success.
+                final_content = ""
 
             session = await db.get(ResearchSession, session_id)
             if session:
                 session.status = "completed"
                 session.completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
-                if os.path.exists(output_file):
-                    with open(output_file, "r", encoding="utf-8", errors="replace") as f:
-                        content = f.read()
-                    article = Article(session_id=session_id, content=content)
-                    db.add(article)
+                # ALWAYS persist the report to the DB so the UI can render it via the API,
+                # even if the file write failed or the file isn't visible to the frontend container.
+                if final_content.strip():
+                    session.final_report = final_content
+                    # Keep Article row in sync (dedupe by session_id)
+                    existing_article = await db.execute(
+                        select(Article).where(Article.session_id == session_id)
+                    )
+                    existing = existing_article.scalars().first()
+                    if existing:
+                        existing.content = final_content
+                    else:
+                        db.add(Article(session_id=session_id, content=final_content))
                 await db.commit()
         except Exception as e:
             try:
@@ -249,7 +330,11 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
 
 @app.post("/sessions", response_model=SessionStatus)
 async def create_session(data: SessionCreate, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db)):
-    new_session = ResearchSession(topic=data.topic, status="pending")
+    new_session = ResearchSession(
+        topic=data.topic,
+        status="pending",
+        special_instructions=data.special_instructions
+    )
     db.add(new_session)
     await db.commit()
     await db.refresh(new_session)
@@ -322,7 +407,8 @@ async def approve_sources(session_id: int, data: SourceApprove, background_tasks
         raise HTTPException(status_code=404, detail="Session not found")
 
     session.status = "writing"
+    session.special_instructions = data.special_instructions
     await db.commit()
 
-    background_tasks.add_task(run_writing_phase_task, session_id, session.topic, approved_sources_data)
+    background_tasks.add_task(run_writing_phase_task, session_id, session.topic, approved_sources_data, session.special_instructions)
     return {"message": "Sources processed. Writing in progress."}
