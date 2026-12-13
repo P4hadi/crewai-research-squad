@@ -6,6 +6,9 @@ report_writing_task:
     APPROVED SOURCES (your ONLY ground truth - base every claim on these):
     {approved_sources}
 
+    SPECIAL USER INSTRUCTIONS (Must be integrated into the synthesis):
+    {special_instructions}
+
     WRITING WORKFLOW (CRITICAL):
     1. EXHAUSTIVE DRAFTING: This is a high-altitude project. You MUST exceed 900 words of substantive prose (target 900-1,200 words).
        Do not summarize; DIVE DEEP. For each section, write at least 2 to 3 expansive, analytical paragraphs.
@@ -31,4 +34,5 @@ report_writing_task:
     A publication-ready, 900-1,200 word academic markdown document about '{topic}'
     written with 2026 temporal accuracy, featuring deep technical synthesis,
     at least one comparative table, numbered [1]/[2] citations grounded in {approved_sources},
+    incorporating any special user instructions provided,
     and NO References section (Python appends it deterministically).

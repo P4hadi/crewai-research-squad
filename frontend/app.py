@@ -131,14 +131,25 @@ else:
         st.markdown(f"**{timer_str}**")
     with col_action:
         output_path = f"output/session_{session_id}.md"
-        if status == "completed" and os.path.exists(output_path):
-            with open(output_path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read()
+        # Render the report from the API response (source of truth), NOT a local file path,
+        # which may be missing or stale inside the frontend container (Session 36 blank bug).
+        report_content = data.get("final_report") or ""
+        if status == "completed" and report_content.strip():
             # Exclude raw URLs in References section from word count
-            body_only = re.split(r'\n#{2,3}\s*References', content, flags=re.IGNORECASE)[0]
+            body_only = re.split(r'\n#{2,3}\s*References', report_content, flags=re.IGNORECASE)[0]
             word_count = len(re.sub(r'https?://\S+', '', body_only).split())
             st.markdown(f"📄 **{word_count} words**")
-            st.download_button("📥 Download Literature Review", content, file_name="literature_review.md", use_container_width=True)
+            col_dl1, col_dl2 = st.columns(2)
+            with col_dl1:
+                st.download_button("📥 Download Review (.md)", report_content, file_name="literature_review.md", use_container_width=True)
+            with col_dl2:
+                bib_path = output_path.replace(".md", ".bib")
+                if os.path.exists(bib_path):
+                    with open(bib_path, "r", encoding="utf-8", errors="replace") as f:
+                        bib_content = f.read()
+                    st.download_button("📚 Download Citations (.bib)", bib_content, file_name="references.bib", use_container_width=True)
+                else:
+                    st.button("📚 No Citations Found", disabled=True, use_container_width=True)
 
     # Live Logging & Document Stream
     log_file = "output/crew_execution.log"
@@ -151,10 +162,19 @@ else:
                 st.code(logs[-3000:], language="text")
             else:
                 st.write("No logs available.")
-        if os.path.exists(output_path):
-            with open(output_path, "r", encoding="utf-8", errors="replace") as f:
-                streamed_content = f.read()
-            st.markdown(f'<div class="report-body">{streamed_content}</div>', unsafe_allow_html=True)
+        if status == "completed":
+            # Render from the API final_report (source of truth), not a local file path.
+            report_content = data.get("final_report") or ""
+            if report_content.strip():
+                st.markdown(f'<div class="report-body">{report_content}</div>', unsafe_allow_html=True)
+            else:
+                # Legacy fallback: still try the local file if the DB has nothing.
+                if os.path.exists(output_path):
+                    with open(output_path, "r", encoding="utf-8", errors="replace") as f:
+                        streamed_content = f.read()
+                    st.markdown(f'<div class="report-body">{streamed_content}</div>', unsafe_allow_html=True)
+                else:
+                    st.error("⚠️ Report content is missing. Please reload or re-run the investigation.")
     else:
         col1, col2 = st.columns([1, 2.2])
         with col1:
@@ -182,13 +202,42 @@ else:
         else:
             approved_ids = []
             for s in sources:
-                if st.checkbox(f"{s['title']} ({s['url']})", value=True, key=s['id']):
+                # Add credibility badges based on URL patterns
+                url = s['url'].lower()
+                badge = ""
+                if any(ext in url for ext in ['.gov', '.edu', '.ac.in']):
+                    badge = "🎓"
+                elif 'nature.com' in url or 'ieee.org' in url or 'sciencedirect.com' in url:
+                    badge = "🏛️"
+                elif 'wikipedia.org' in url:
+                    badge = "🌐"
+
+                label = f"{badge} {s['title']} ({s['url']})" if badge else f"{s['title']} ({s['url']})"
+
+                if st.checkbox(label, value=True, key=s['id']):
                     approved_ids.append(s['id'])
+
+            st.caption("🎓 Academic/Gov | 🏛️ Trusted Publisher | 🌐 Wikipedia")
+
+            st.write("---")
+            special_instructions = st.text_area(
+                "💡 **Special Instructions for Writer (Optional)**:",
+                placeholder="e.g., Focus heavily on the Indian market context, or emphasize environmental sustainability implications...",
+                help="These instructions will be directly injected into the Writer agent's prompt to customize the output report focus."
+            )
 
             c1, c2 = st.columns(2)
             with c1:
                 if st.button("🚀 Finalize & Synthesize", use_container_width=True):
-                    requests.post(f"{BACKEND_URL}/sessions/{session_id}/approve", json={"approved_source_ids": approved_ids, "rejected_source_ids": []}, timeout=10)
+                    requests.post(
+                        f"{BACKEND_URL}/sessions/{session_id}/approve",
+                        json={
+                            "approved_source_ids": approved_ids,
+                            "rejected_source_ids": [],
+                            "special_instructions": special_instructions if special_instructions.strip() else None
+                        },
+                        timeout=10
+                    )
                     st.rerun()
             with c2:
                 if st.button("🔄 Reload / Search Different Sources", use_container_width=True):

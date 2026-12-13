@@ -68,12 +68,17 @@ def tavily_search(query: str) -> str:
             if source_url.startswith("http") and source_url not in EXCLUDED_SEARCH_URLS and _domain not in EXCLUDED_SEARCH_DOMAINS:
                 VERIFIED_SEARCH_URLS.add(source_url)
                 VERIFIED_SEARCH_SOURCES[source_url] = {"title": title, "snippet": snippet}
-            content = snippet
+            # Truncate each content snippet to ~500 chars to stay under Groq TPM limits
+            content = (snippet[:500] + "...") if len(snippet) > 500 else snippet
             formatted_results.append(
                 f"### Result {i}: {title}\n- **URL:** {source_url}\n- **Content:** {content}\n"
             )
 
         result = "\n".join(formatted_results)
+        # Cap total tool output to ~2,200 chars (~2,000 tokens) so each Searcher turn
+        # stays comfortably under Groq's per-minute token limit.
+        if len(result) > 2200:
+            result = result[:2200] + "\n...(truncated to stay within model context)"
         logger.info("[Hybrid Scraper] Tavily Search returned %d chars for query '%s'.", len(result), query)
         return result
     except Exception as exc:

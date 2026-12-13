@@ -4,6 +4,7 @@ from datetime import datetime
 
 class SessionCreate(BaseModel):
     topic: str
+    special_instructions: Optional[str] = None
 
 class SourceResponse(BaseModel):
     id: int
@@ -15,6 +16,7 @@ class SourceResponse(BaseModel):
 class SourceApprove(BaseModel):
     approved_source_ids: List[int]
     rejected_source_ids: List[int]
+    special_instructions: Optional[str] = None
 
 class SessionStatus(BaseModel):
     id: int
@@ -22,3 +24,5 @@ class SessionStatus(BaseModel):
     status: str
     created_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
+    special_instructions: Optional[str] = None
+    final_report: Optional[str] = None
