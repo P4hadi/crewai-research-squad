@@ -74,8 +74,9 @@ def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: se
         if not url:
             continue
 
-        # Enforce whitelist: only accept URLs registered by Tavily or doi.org links
-        if url not in VERIFIED_SEARCH_SOURCES and not url.startswith("https://doi.org/"):
+        # STRICT WHITELIST: only accept URLs literally returned by Tavily (recorded in VERIFIED_SEARCH_SOURCES).
+        # Do NOT allow arbitrary doi.org links that the LLM may have hallucinated.
+        if url not in VERIFIED_SEARCH_SOURCES:
             continue
 
         # Exclude URLs/domains rejected by a Reload Sources action
@@ -200,15 +201,18 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
                     meta = VERIFIED_SEARCH_SOURCES.get(url, s.get("title", "Verified Source"))
                     if isinstance(meta, dict):
                         s["title"] = meta.get("title", s.get("title", "Verified Source"))
+                        # Include compact snippet from Tavily for Writer grounding
+                        s["snippet"] = meta.get("snippet", "")
                     else:
                         s["title"] = meta if meta else s.get("title", "Verified Source")
+                        s["snippet"] = ""
                     if not s["title"] or s["title"] == "Verified Source":
                          domain = re.sub(r'https?://', '', url).split('/')[0].replace('www.', '')
                          s["title"] = domain.capitalize()
                     citable_sources.append(s)
 
             sources_str = "\n".join([
-                f"[{s['citation_num']}] **{s['title']}**\n    URL: {s['url']}"
+                f"[{s['citation_num']}] **{s['title']}**\n    URL: {s['url']}\n    Snippet: {s.get('snippet', '')[:300]}"
                 for s in citable_sources
             ]) or "No citable sources with real URLs were approved."
 

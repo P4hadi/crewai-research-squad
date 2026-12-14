@@ -67,7 +67,9 @@ def tavily_search(query: str) -> str:
             _domain = _re.sub(r'https?://', '', _base_domain).split('/')[0].replace('www.', '')
             if source_url.startswith("http") and source_url not in EXCLUDED_SEARCH_URLS and _domain not in EXCLUDED_SEARCH_DOMAINS:
                 VERIFIED_SEARCH_URLS.add(source_url)
-                VERIFIED_SEARCH_SOURCES[source_url] = {"title": title, "snippet": snippet}
+                # Store compact snippet (~250 chars) for Writer grounding
+                compact_snippet = snippet[:250].strip()
+                VERIFIED_SEARCH_SOURCES[source_url] = {"title": title, "snippet": compact_snippet}
             # Truncate each content snippet to ~500 chars to stay under Groq TPM limits
             content = (snippet[:500] + "...") if len(snippet) > 500 else snippet
             formatted_results.append(

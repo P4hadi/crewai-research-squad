@@ -19,14 +19,27 @@ report_writing_task:
        ## Abstract (Dense technical summary, ~100-150 words)
        ## Key Technical Trends & Empirical Findings (~250-300 words, min 2-3 paragraphs)
        ## Deep Architecture Analysis & Comparative Overview (~250-300 words, min 2-3 paragraphs + Table)
+          TABLE RULE: Choose table columns ONLY from data actually present in the approved source snippets above.
+          Prefer columns like "Category / Sector | Key Evidence / Trend | Supporting Source" that can be fully populated.
+          NEVER create a generic column (e.g. "Adoption Rate") that ends up 100% "Not specified in sources".
+          Use "Not specified in sources" ONLY as a fallback for an individual missing cell, never for an entire column.
        ## Implementation Challenges & Practical Solutions (~150-200 words, min 2 paragraphs)
        ## Strategic Conclusion & Future Outlook (~150 words, min 2 paragraphs)
        ## References (STOP the body before this heading. Python will append it.)
     3. STRICT GROUNDING: Every technical claim must cite an approved source using ONLY the number in brackets, e.g., [1].
        FORBIDDEN: Do NOT include website titles, author names, publication titles, or URLs inside the body paragraphs.
        USE ONLY THE NUMBER: [1], [2], etc.
+       MANDATORY: Cite sources in ALL body sections including Abstract, Key Technical Trends, Deep Architecture Analysis,
+       Implementation Challenges, and Strategic Conclusion. No section may be citation-free if it makes factual claims.
+       CRITICAL - Implementation Challenges & Practical Solutions: EVERY paragraph in this section MUST anchor its
+       challenges or recommendations to at least one approved source [n]. For example, tie reskilling or hiring challenges
+       to the specific findings in [2] (early-career decline) or [5] (junior hiring reduction), and tie data-quality or
+       integration challenges to relevant evidence in the approved sources. A paragraph with zero citations in this section
+       is a critical failure — rewrite it to include at least one [n] citation before outputting.
     4. NO INVENTIONS: Never invent metrics, percentages, timelines (e.g. '6-12 months'), or figures
-       not explicitly stated in {approved_sources}. Use "Not specified in sources" for missing table data.
+       not explicitly stated in the approved sources above. Use "Not specified in sources" for missing table data.
+       CRITICAL: If a table cell contains a numeric claim (e.g., ">300% increase"), the source snippet MUST contain that exact number.
+       Do NOT write "Specific values not provided" in a row that already asserts a quantitative trend.
     5. NO META-LEAKS: No "Source Verification", "Technical Excerpts", "API Response", or "According to sources" filler. Write pure academic text.
     6. ATX HEADINGS ONLY: Use '#' for Title, '##' for sections. No Setext '==='/'---' underlines and no '**Bold Title**' pseudo-headings.
     7. Output ONLY raw markdown, and STOP the body before the References heading (Python appends a deterministic ## References section).
