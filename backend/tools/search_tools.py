@@ -91,10 +91,9 @@ def clear_verified_sources():
     VERIFIED_SEARCH_SOURCES.clear()
     VERIFIED_SEARCH_URLS.clear()
 
-@tool("Tavily AI Search")
 @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
-def tavily_search(query: str) -> str:
-    """Search the web for up-to-date facts, empirical benchmarks, and citations using Tavily AI."""
+def execute_tavily_search(query: str) -> str:
+    """Core Tavily search logic in plain Python (zero CrewAI Tool wrapper overhead)."""
     api_key = os.getenv("TAVILY_API_KEY")
     if not api_key:
         return "Error: TAVILY_API_KEY is missing from environment variables."
@@ -155,6 +154,11 @@ def tavily_search(query: str) -> str:
     except Exception as exc:
         logger.exception("[Hybrid Scraper] Exception in Tavily Search: %s", exc)
         return f"Error executing Tavily search: {str(exc)}"
+
+@tool("Tavily AI Search")
+def tavily_search(query: str) -> str:
+    """Search the web for up-to-date facts, empirical benchmarks, and citations using Tavily AI."""
+    return execute_tavily_search(query)
 
 def _apify_scrape(url: str) -> str:
     """Tier 3: Apify fallback scraper using website-content-crawler Actor."""
