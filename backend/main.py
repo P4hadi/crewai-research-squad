@@ -22,6 +22,7 @@ from crewai import LLM
 from pathlib import Path
 import asyncio
 import json
+import logging
 import os
 import re
 from dotenv import load_dotenv
