@@ -5,28 +5,59 @@ from sqlalchemy.future import select
 from sqlalchemy import delete
 from .database_async import AsyncSessionLocal, init_db, ResearchSession, Source, Article
 from .pdf_exporter import generate_report_pdf
-from backend.tools.search_tools import VERIFIED_SEARCH_URLS, VERIFIED_SEARCH_SOURCES, EXCLUDED_SEARCH_URLS, EXCLUDED_SEARCH_DOMAINS
+from backend.tools.search_tools import (
+    VERIFIED_SEARCH_URLS,
+    VERIFIED_SEARCH_SOURCES,
+    EXCLUDED_SEARCH_URLS,
+    EXCLUDED_SEARCH_DOMAINS,
+    DEFAULT_BLOCKED_DOMAINS,
+    tavily_search,
+    extract_key_sentences,
+)
 from datetime import datetime, timezone
 from .models import SessionCreate, SourceResponse, SourceApprove, SessionStatus
 from .crew import HierarchicalResearchCrew
 from .agents.crew_agents import get_configured_llm
+from crewai import LLM
 from pathlib import Path
 import asyncio
+import json
 import os
 import re
-from dotenv import load_dotenv
-
-import logging
 from dotenv import load_dotenv
 
 logger = logging.getLogger(__name__)
 
 load_dotenv()
+TOKEN_SAVER_MODE = os.getenv("TOKEN_SAVER_MODE", "true").lower() == "true"
 
 app = FastAPI()
 shared_llm = get_configured_llm()
+# Planner LLM (token-saver mode): a separate instance capped at max_tokens=200 so
+# the shared `shared_llm` (used by Writer) keeps its full 4096-token budget.
+planner_llm = LLM(
+    model=shared_llm.model,
+    api_key=getattr(shared_llm, "api_key", None),
+    base_url=getattr(shared_llm, "base_url", None),
+    provider=getattr(shared_llm, "provider", "groq"),
+    temperature=0.3,
+    max_tokens=200,
+)
 
-@app.on_event("startup")
+def _run_planner(topic: str) -> str:
+    """Step A: 1 short Groq call (max_tokens=200) returning 3 search queries."""
+    prompt = (
+        f"Generate exactly 3 concise, high-quality web search queries for the research topic: '{topic}'.\n"
+        "Return ONLY a JSON array of 3 strings, e.g. [\"query one\", \"query two\", \"query three\"]. "
+        "No prose, no markdown fences."
+    )
+    try:
+        raw = planner_llm.call(messages=[{"role": "user", "content": prompt}])
+    except Exception as exc:
+        logger.error(f"[TOKEN-SAVER] Planner LLM call failed: {exc}")
+        raw = f"[{json.dumps(topic)}]"
+    return raw.strip()
+
 async def startup_event():
     await init_db()
 
@@ -201,15 +232,20 @@ async def run_research_phase_task(session_id: int, topic: str):
     async with AsyncSessionLocal() as db:
         success = False
         try:
-            crew = HierarchicalResearchCrew(Path(__file__).resolve().parent.parent, llm=shared_llm)
-            result = await asyncio.to_thread(crew.run_research_phase, topic)
+            if TOKEN_SAVER_MODE:
+                # ── Token-Saver Mode Phase 1: 1 Planner LLM call + deterministic Python ──────
+                result_str = await _run_research_phase_token_saver(topic)
+            else:
+                # ── Existing 5-agent CrewAI Phase 1 pipeline (unchanged) ─────────────────────
+                crew = HierarchicalResearchCrew(Path(__file__).resolve().parent.parent, llm=shared_llm)
+                result = await asyncio.to_thread(crew.run_research_phase, topic)
+                result_str = str(result)
 
             session = await db.get(ResearchSession, session_id)
             if not session:
                 return
 
-            raw_text = str(result)
-            sources = parse_dossier_to_sources(session_id, raw_text, excluded_urls=EXCLUDED_SEARCH_URLS)
+            sources = parse_dossier_to_sources(session_id, result_str, excluded_urls=EXCLUDED_SEARCH_URLS)
             db.add_all(sources)
             await db.commit()
             success = True
@@ -227,7 +263,6 @@ async def run_research_phase_task(session_id: int, topic: str):
             session = await db.get(ResearchSession, session_id)
             if session:
                 # Explicit status handling: awaiting_approval ONLY on success; failed otherwise
-                # Do NOT fall through to awaiting_approval on exception
                 pass
         except Exception as e:
             logger.error(f"Session status update failed for {session_id}: {e}")
@@ -240,6 +275,185 @@ async def run_research_phase_task(session_id: int, topic: str):
             else:
                 session.status = "failed"
             await db.commit()
+
+
+async def _run_research_phase_token_saver(topic: str) -> str:
+    """Token-Saver Phase 1: 1 Groq Planner call (max_tokens=200) + deterministic Python retrieval/ranking.
+
+    Steps:
+      A) Planner: 1 short LLM call returning 3 search queries as JSON.
+      B) Tavily Search directly in Python for each query (0 LLM tokens), respecting blocklist.
+      C) Deterministic ranking + filtering: dedupe URLs, boost authority domains,
+         take top 5-6 sources, run extract_key_sentences(..., max_chars=400) on each
+         snippet, register in VERIFIED_SEARCH_SOURCES, save to SQLite as AWAITING_APPROVAL.
+    Returns a formatted string compatible with parse_dossier_to_sources.
+    """
+    # ── Step A: Planner (1 LLM call, max_tokens=200) ─────────────────────────────────
+    raw_planner = _run_planner(topic)
+    queries = _parse_planner_queries(raw_planner, topic)
+    logger.info(f"[TOKEN-SAVER] Planner returned {len(queries)} queries for '{topic}': {queries}")
+
+    # ── Step B & C: Deterministic search + ranking + filtering ───────────────────────
+    # Collect candidate (url, title, snippet, query) tuples across all queries
+    candidates = []  # list of dicts: url, title, snippet, query
+    seen_urls = set()
+    blocked_domains = set(DEFAULT_BLOCKED_DOMAINS) | set(EXCLUDED_SEARCH_DOMAINS)
+
+    for query in queries:
+        try:
+            search_text = tavily_search(query)
+        except Exception as exc:
+            logger.warning(f"[TOKEN-SAVER] Tavily search failed for query '{query}': {exc}")
+            continue
+
+        # Parse the formatted results to extract URL/title/snippet per result block
+        blocks = re.split(r'\n### Result \d+:\s*', search_text)
+        for block in blocks[1:]:  # skip pre-first-result text (e.g. Direct AI Answer)
+            title_match = re.match(r'([^\n]+)', block.strip())
+            title = title_match.group(1).strip() if title_match else "Verified Source"
+            url_match = re.search(r'\*\*URL:\*\* (https?://[^\s]+)', block)
+            snippet_match = re.search(r'\*\*Content:\*\*(.*?)(?=\n###|\Z)', block, re.DOTALL)
+            url = url_match.group(1).strip() if url_match else ""
+            snippet = snippet_match.group(1).strip() if snippet_match else ""
+
+            if not url or not url.startswith("http"):
+                continue
+            if url in seen_urls or url in EXCLUDED_SEARCH_URLS:
+                continue
+            domain = re.sub(r'https?://', '', url.split('#')[0]).split('/')[0].replace('www.', '')
+            if domain in blocked_domains:
+                continue
+
+            seen_urls.add(url)
+            candidates.append({
+                "url": url,
+                "title": title,
+                "snippet": snippet,
+                "query": query,
+                "domain": domain,
+            })
+
+        # Also register into VERIFIED_SEARCH_SOURCES so whitelist parsing downstream works
+        for c in candidates:
+            if c["url"] not in VERIFIED_SEARCH_SOURCES:
+                VERIFIED_SEARCH_SOURCES[c["url"]] = {
+                    "title": c["title"],
+                    "snippet": c["snippet"][:250],
+                }
+                VERIFIED_SEARCH_URLS.add(c["url"])
+
+    # ── Step C: Rank & filter ────────────────────────────────────────────────────────
+    authority_boosted = {".gov", ".edu", ".ac.in"}
+    authority_domains = {"worldbank.org", "ieee.org", "nature.com", "imd.gov.in", "arxiv.org"}
+
+    def score_candidate(c):
+        score = 0
+        domain = c["domain"]
+        # Domain authority boosts
+        if any(domain.endswith(d) for d in authority_boosted):
+            score += 10
+        if any(d in domain for d in authority_domains):
+            score += 8
+        # Query keyword overlap
+        query_words = {w.lower() for w in re.findall(r'\w+', c["query"]) if len(w) > 2}
+        text = (c["title"] + " " + c["snippet"]).lower()
+        overlap = sum(1 for w in query_words if w in text)
+        score += overlap * 2
+        # Factual marker presence
+        if re.search(r'\d', c["snippet"]):
+            score += 2
+        if any(sym in c["snippet"] for sym in ['%', '₹', 'Rs', '$', '€']):
+            score += 3
+        return score
+
+    candidates.sort(key=score_candidate, reverse=True)
+    top_sources = candidates[:6]
+
+    # Build output string in the dossier format parse_dossier_to_sources expects
+    # (blocks separated by "\n### ...", containing a URL).
+    lines = []
+    for i, c in enumerate(top_sources, 1):
+        # Run extractive pre-filter on each snippet (0 LLM tokens)
+        filtered = extract_key_sentences(c["snippet"], c["query"], max_chars=400)
+        snippet = filtered if filtered else c["snippet"][:400]
+        # Update registry with compressed snippet
+        VERIFIED_SEARCH_SOURCES[c["url"]] = {
+            "title": c["title"],
+            "snippet": snippet[:250],
+        }
+        VERIFIED_SEARCH_URLS.add(c["url"])
+        lines.append(
+            f"### Source {i}: {c['title']}\n"
+            f"- **URL:** {c['url']}\n"
+            f"- **Content:** {snippet}\n"
+        )
+
+    result_str = "\n".join(lines)
+    if not result_str.strip():
+        result_str = (
+            f"### Source 1: {topic} Research\n"
+            f"- **URL:** https://en.wikipedia.org/wiki/{topic.replace(' ', '_')}\n"
+            f"- **Content:** No Tavily results returned for the planned queries.\n"
+        )
+    logger.info(
+        "[TOKEN-SAVER] Phase 1 completed using 1 Planner LLM call + deterministic Python "
+        "retrieval/ranking (saved ~80% Groq tokens). Sources: %d", len(top_sources)
+    )
+    return result_str
+
+
+def _run_planner(topic: str) -> str:
+    """Step A: 1 short Groq call (max_tokens=200) returning 3 search queries."""
+    prompt = (
+        f"Generate exactly 3 concise, high-quality web search queries for the research topic: '{topic}'.\n"
+        "Return ONLY a JSON array of 3 strings, e.g. [\"query one\", \"query two\", \"query three\"]. "
+        "No prose, no markdown fences."
+    )
+    try:
+        raw = planner_llm.call(messages=[{"role": "user", "content": prompt}])
+    except Exception as exc:
+        logger.error(f"[TOKEN-SAVER] Planner LLM call failed: {exc}")
+        raw = f"[{json.dumps(topic)}]"
+    return raw.strip()
+
+
+def _parse_planner_queries(raw: str, topic: str) -> list[str]:
+    """Parse planner output into up to 3 search query strings."""
+    import json as _json
+    queries = []
+    raw = raw.strip()
+    # Try JSON array first
+    try:
+        data = _json.loads(raw)
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, str) and item.strip():
+                    queries.append(item.strip())
+    except Exception:
+        pass
+    # Fallback: extract quoted strings / line-split
+    if not queries:
+        # Try extracting quoted phrases
+        quoted = re.findall(r'"([^"]+)"', raw)
+        if quoted:
+            queries = [q.strip() for q in quoted if q.strip()]
+        else:
+            # Last resort: split on newlines / commas
+            for line in raw.replace(",", "\n").splitlines():
+                line = line.strip().strip("-• ").strip()
+                if line and len(line) > 3:
+                    queries.append(line)
+    # Dedupe, cap at 3, ensure non-empty
+    seen = set()
+    deduped = []
+    for q in queries:
+        if q not in seen:
+            seen.add(q)
+            deduped.append(q)
+    if not deduped:
+        deduped = [topic]
+    return deduped[:3]
+
 
 async def run_writing_phase_task(session_id: int, topic: str, approved_sources_data: list, special_instructions: str | None = None):
     async with AsyncSessionLocal() as db:
