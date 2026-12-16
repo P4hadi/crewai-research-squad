@@ -12,6 +12,7 @@ from backend.tools.search_tools import (
     EXCLUDED_SEARCH_DOMAINS,
     DEFAULT_BLOCKED_DOMAINS,
     tavily_search,
+    execute_tavily_search,
     extract_key_sentences,
 )
 from datetime import datetime, timezone
@@ -302,7 +303,8 @@ async def _run_research_phase_token_saver(topic: str) -> str:
 
     for query in queries:
         try:
-            search_text = tavily_search(query)
+            # Use plain Python helper to avoid CrewAI Tool wrapper issues
+            search_text = execute_tavily_search(query)
         except Exception as exc:
             logger.warning(f"[TOKEN-SAVER] Tavily search failed for query '{query}': {exc}")
             continue
@@ -398,8 +400,16 @@ async def _run_research_phase_token_saver(topic: str) -> str:
         )
     logger.info(
         "[TOKEN-SAVER] Phase 1 completed using 1 Planner LLM call + deterministic Python "
-        "retrieval/ranking (saved ~80% Groq tokens). Sources: %d", len(top_sources)
+        f"retrieval/ranking (saved ~80% Groq tokens). Sources: {len(top_sources)}"
     )
+    # Write execution log entry so Streamlit Live Execution Logs show this status
+    log_file = "output/crew_execution.log"
+    os.makedirs(os.path.dirname(log_file), exist_ok=True)
+    with open(log_file, "a", encoding="utf-8") as f:
+        f.write(
+            "[TOKEN-SAVER] Phase 1 completed using 1 Planner LLM call + deterministic Python "
+            f"retrieval/ranking (saved ~80% Groq tokens). Sources: {len(top_sources)}\n"
+        )
     return result_str
 
 
