@@ -5,6 +5,7 @@ import logging
 from typing import Any, Dict, List
 from crewai.tools import tool
 import requests
+import re
 from dotenv import load_dotenv
 from tenacity import retry, stop_after_attempt, wait_exponential
 
@@ -13,9 +14,69 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Registry of verified search URLs to prevent hallucinations (maps url -> title)
-VERIFIED_SEARCH_SOURCES = {}
-VERIFIED_SEARCH_URLS = set()
+# Default low-authority domain blocklist to keep reports strictly professional
+DEFAULT_BLOCKED_DOMAINS = {
+    "instagram.com", "facebook.com", "tiktok.com", "pinterest.com",
+    "quora.com", "x.com", "twitter.com", "reddit.com", "youtube.com"
+}
+
+def extract_key_sentences(text: str, query: str, max_chars: int = 450) -> str:
+    """Zero-dependency extractive pre-filter to cut Groq token usage.
+
+    Splits text into sentences, scores each by query keyword overlap + presence of
+    quantitative/factual markers (digits, %, Rs, ₹, $, years 20xx), and keeps only
+    the highest-value sentences up to max_chars.
+    """
+    if not text or len(text.strip()) <= max_chars:
+        return text or ""
+
+    # Split into sentences using punctuation boundaries
+    raw_sentences = re.split(r'(?<=[.!?])\s+', text)
+    if not raw_sentences:
+        return text[:max_chars]
+
+    query_words = {w.lower() for w in re.findall(r'\w+', query) if len(w) > 2}
+
+    scored = []
+    for s in raw_sentences:
+        s_lower = s.lower()
+        score = 0
+        # Keyword overlap bonus
+        for qw in query_words:
+            if qw in s_lower:
+                score += 3
+        # Quantitative/factual marker bonus (digits, symbols, years)
+        if re.search(r'\d', s):
+            score += 2
+        if any(sym in s for sym in ['%', '₹', 'Rs', '$', '€', 'INR', 'USD']):
+            score += 3
+        if re.search(r'20\d{2}', s):  # 20xx years
+            score += 2
+
+        # Penalize very short fragment sentences
+        if len(s.strip()) < 20:
+            score -= 1
+
+        scored.append((score, s.strip()))
+
+    # Sort descending by score, maintaining relative order for ties where possible
+    scored.sort(key=lambda x: x[0], reverse=True)
+
+    kept = []
+    current_len = 0
+    # Add a mandatory filter for high-signal sentences only
+    for score, s in scored:
+        # Require at least score >= 3 (e.g., keyword match) to include in the output
+        if score < 3:
+            continue
+        if current_len + len(s) + 1 <= max_chars:
+            kept.append(s)
+            current_len += len(s) + 1
+        else:
+            break
+
+    # If filter was too aggressive, fallback to original raw text
+    return " ".join(kept) if kept else text[:max_chars]
 
 # URLs/domains excluded by a Reload Sources action so re-runs return different sites
 EXCLUDED_SEARCH_URLS = set()
@@ -42,8 +103,10 @@ def tavily_search(query: str) -> str:
         "max_results": 10,
         "include_answer": True
     }
-    if EXCLUDED_SEARCH_URLS:
-        payload["exclude_domains"] = sorted(EXCLUDED_SEARCH_DOMAINS)
+    # Always include the low-authority blocklist, plus any user-excluded domains
+    excluded_domains = set(DEFAULT_BLOCKED_DOMAINS) | set(EXCLUDED_SEARCH_DOMAINS)
+    if excluded_domains:
+        payload["exclude_domains"] = sorted(excluded_domains)
 
     try:
         response = requests.post(url, json=payload, timeout=15)
@@ -70,8 +133,10 @@ def tavily_search(query: str) -> str:
                 # Store compact snippet (~250 chars) for Writer grounding
                 compact_snippet = snippet[:250].strip()
                 VERIFIED_SEARCH_SOURCES[source_url] = {"title": title, "snippet": compact_snippet}
+            # Extractive pre-filter: keep only high-signal factual sentences (cuts Groq token usage)
+            filtered_snippet = extract_key_sentences(snippet, query, max_chars=450)
             # Truncate each content snippet to ~500 chars to stay under Groq TPM limits
-            content = (snippet[:500] + "...") if len(snippet) > 500 else snippet
+            content = (filtered_snippet[:500] + "...") if len(filtered_snippet) > 500 else filtered_snippet
             formatted_results.append(
                 f"### Result {i}: {title}\n- **URL:** {source_url}\n- **Content:** {content}\n"
             )
