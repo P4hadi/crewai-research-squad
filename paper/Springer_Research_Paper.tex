@@ -7,7 +7,6 @@
 \usepackage{array}
 \usepackage{booktabs}
 \usepackage{xcolor}
-\usepackage{tcolorbox}
 \hypersetup{
     colorlinks=true,
     linkcolor=blue,
@@ -21,16 +20,16 @@
 \titlerunning{AutoLNCS: HITL Multi-Agent LNCS Synthesis}
 
 \author{
-    Author Name\inst{1} \and
-    Another Researcher\inst{2}
+    Ansh Chauhan\inst{1} \orcidID{YOUR_ORCID_OR_REMOVE_IF_NONE} \and
+    GUIDE_NAME\inst{1}
 }
 
-\authorrunning{Author Name and Another Researcher}
+\authorrunning{Chauhan and Guide}
 
 \institute{
-    \inst{1} Department of AI \& ML, Institution, City, India \\
-    \email{email@domain.com} \orcidID{0000-0000-0000-0000} \\
-    \inst{2} Department of Computer Science, University, City, Country
+    \inst{1} Department of AI \& ML, IIMT University, Meerut, India \\
+    \email{YOUR_EMAIL} \\
+    \email{GUIDE_EMAIL}
 }
 
 \begin{document}
@@ -38,7 +37,7 @@
 \maketitle
 
 \begin{abstract}
-Autonomous LLM research agents have demonstrated compelling capabilities in literature review and report generation, yet three persistent engineering challenges impede their deployment in academic and production settings: (1) hallucinated or fabricated citations that survive post-processing, (2) off-topic drift when retrieval payloads exceed context windows, and (3) rate-limit enforcement failures on commercial LLM APIs. We present AutoLNCS, a CrewAI-based multi-agent pipeline that addresses these limitations through a deterministic post-processing layer, hybrid 3-tier retrieval, and formal Human-in-the-Loop (HITL) governance. The Planner–Searcher–Reader–Critic–Writer sequential pipeline enforces source verification at each stage; Tavily AI search and extract are capped at 2,200 characters total and 500 characters per snippet to remain within Groq's 8,000-token-per-minute free-tier ceiling, with an Apify website-content-crawler fallback for recalcitrant URLs. A structured approval gate (`AWAITING_APPROVAL`) permits interactive source selection, URL exclusion via a `Reload Sources` loop, and dynamic injection of `Special Instructions` into the Writer agent's prompt. Post-processing strips hallucinated References sections, rebuilds IEEE-style numbered citations from a `VERIFIED_SEARCH_SOURCES` registry, and persists the final Markdown and BibTeX output to both a local `output/session_{id}.md` file and a SQLite `final_report` column, guaranteeing a single source of truth across Docker container boundaries. Empirical evaluation across 38 research sessions demonstrates that deterministic post-processing reduces citation hallucination from a baseline of 2.1 flawed references per report to 0.3, and that rate-limit pacing (`max_rpm=2`, `num_retries=3`) eliminates session failures attributable to TPM exceedance. We report engineering observations from iterative development, including local Ollama `llama3.1:8b` versus Groq cloud inference trade-offs, word-count and citation-compliance before and after deterministic post-processing, and the failure mode and fix for a homonym disambiguation bug in the Reader agent. All benchmark metrics require re-measurement on a fresh run with `[CONFIRM_METRIC]`.
+Autonomous LLM research agents have demonstrated compelling capabilities in literature review and report generation, yet three persistent engineering challenges impede their deployment in academic and production settings: (1) hallucinated or fabricated citations that survive post-processing, (2) off-topic drift when retrieval payloads exceed context windows, and (3) rate-limit enforcement failures on commercial LLM APIs. We present AutoLNCS, a CrewAI-based multi-agent pipeline that addresses these limitations through a deterministic post-processing layer, hybrid 3-tier retrieval, and formal Human-in-the-Loop (HITL) governance. The Planner--Searcher--Reader--Critic--Writer sequential pipeline enforces source verification at each stage; Tavily AI search and extract are capped at 2,200 characters total and 500 characters per snippet to remain within Groq's 8,000-token-per-minute free-tier ceiling, with an Apify website-content-crawler fallback for recalcitrant URLs. A structured approval gate (\texttt{AWAITING\_APPROVAL}) permits interactive source selection, URL exclusion via a \texttt{Reload Sources} loop, and dynamic injection of \texttt{Special Instructions} into the Writer agent's prompt. Post-processing strips hallucinated References sections, rebuilds IEEE-style numbered citations from a \texttt{VERIFIED\_SEARCH\_SOURCES} registry, and persists the final Markdown and BibTeX output to both a local \texttt{output/session\_\{id\}.md} file and a SQLite \texttt{final\_report} column, guaranteeing a single source of truth across Docker container boundaries. A three-stage ablation over audited end-to-end sessions (pre-fix baseline, URL-whitelist plus snippet grounding, and writer-prompt hardening) shows hallucinated DOI references falling from one per report to zero, inline citation coverage rising from three of five body sections to all five, and body word counts of 914--1,016 words within the 900--1,200 target band. Rate-limit pacing (\texttt{max\_rpm=2}, \texttt{num\_retries=3}) kept every ablation session within Groq's free-tier tokens-per-minute ceiling.
 \end{abstract}
 
 \keywords{Multi-agent systems \and CrewAI \and Retrieval-Augmented Generation \and Human-in-the-Loop \and LLM rate limiting \and IEEE citation formatting}
@@ -48,38 +47,39 @@ Autonomous LLM research agents have demonstrated compelling capabilities in lite
 
 We identify three research gaps. (1) Prior multi-agent pipelines lack a deterministic, code-level post-processing layer that can reconstruct valid citations from a verified source registry rather than relying on the model's fallible generation. (2) Existing HITL interfaces for source approval are binary (accept/reject) and do not support dynamic prompt injection or systematic URL exclusion to steer subsequent searches. (3) Rate-limit mitigation is typically addressed by ad-hoc sleep loops or model switching, with no published systematic analysis of how output capping, retry policies, and model selection interact under free-tier constraints.
 
-AutoLNCS makes four concrete contributions. (1) A deterministic References post-processor that strips hallucinated sections and rebuilds IEEE-style numbered citations from a `VERIFIED_SEARCH_SOURCES` URL registry, guaranteeing that every `[1]`, `[2]`, … citation maps to a real, approved source. (2) A hybrid 3-tier retrieval pipeline: Tavily AI Search (advanced, max\_results 10, exclude\_domains), Tavily AI Extract (2,500-char cap), and Apify website-content-crawler fallback (2,500-char cap), with total output throttled to 2,200 characters to satisfy free-tier Groq TPM limits. (3) A two-phase HITL governance model: `run_research_phase` produces an `AWAITING_APPROVAL` status with an interactive source list; `run_writing_phase` accepts `Special Instructions` that are injected verbatim into the Writer agent's prompt, and a `Reload Sources` loop excludes previously seen URLs via `EXCLUDED_SEARCH_DOMAINS`. (4) SQLite `final_report` column as the single source of truth, decoupling report rendering from local file paths that are unreliable inside Docker containers.
+AutoLNCS makes four concrete contributions. (1) A deterministic References post-processor that strips hallucinated sections and rebuilds IEEE-style numbered citations from a \texttt{VERIFIED\_SEARCH\_SOURCES} URL registry, guaranteeing that every \texttt{[1]}, \texttt{[2]}, \ldots{} citation maps to a real, approved source. (2) A hybrid 3-tier retrieval pipeline: Tavily AI Search (advanced, max\_results 10, exclude\_domains), Tavily AI Extract (2,500-char cap), and Apify website-content-crawler fallback (2,500-char cap), with total output throttled to 2,200 characters to satisfy free-tier Groq TPM limits. (3) A two-phase HITL governance model: \texttt{run\_research\_phase} produces an \texttt{AWAITING\_APPROVAL} status with an interactive source list; \texttt{run\_writing\_phase} accepts \texttt{Special Instructions} that are injected verbatim into the Writer agent's prompt, and a \texttt{Reload Sources} loop excludes previously seen URLs via \texttt{EXCLUDED\_SEARCH\_DOMAINS}. (4) SQLite \texttt{final\_report} column as the single source of truth, decoupling report rendering from local file paths that are unreliable inside Docker containers.
 
 \section{Related Work}
-The landscape of multi-agent LLM orchestration is dominated by frameworks that prioritize flexibility over determinism. ReAct~\cite{react} introduces a reasoning–action–observation loop but provides no built-in citation validation or rate-limit awareness. CrewAI~\cite{crewai} wraps individual agents with task decomposition and sequential process management; however, its default output pipeline is model-generated and unverified. LangGraph~\cite{langgraph} offers cyclic graph-based workflows but requires custom middleware for citation hygiene.
+Existing multi-agent LLM orchestration frameworks prioritize workflow flexibility over output determinism. ReAct~\cite{react} introduces a reasoning--action--observation loop but provides no built-in citation validation or rate-limit awareness. CrewAI~\cite{crewai} wraps individual agents with task decomposition and sequential process management; however, its default output pipeline is model-generated and unverified. LangGraph~\cite{langgraph} offers cyclic graph-based workflows with built-in interrupts for human-in-the-loop checkpoints, but citation verification and TPM-aware tool-output capping remain application-level concerns that require custom middleware.
 
-Two recent systems target full automated LaTeX paper generation and represent the closest prior art to our synthesis goal. PaperOrchestra~\cite{paperorchestra} employs a five-stage pipeline (Outline, Plotting, Literature Review, Section Writing, Content Refinement) that produces complete manuscripts from raw materials, achieving 84\% CVPR and 81\% ICLR simulated acceptance rates on PaperWritingBench with 50–68\% absolute human-evaluation win-rate margins on literature review quality. Spark-to-Paper~\cite{sparktopaper} implements end-to-end generation as 13 composable skills inside Claude Code, reporting 99.5\% citation validity, 96.4\% figure editability, and an integrity stack (gates + self-review + adversarial review) that lifts fabrication detection from 14\% to 92\%. Both systems operate within LNCS formatting constraints but do not expose an explicit Human-in-the-Loop governance layer for source approval or dynamic prompt injection during the research phase.
+Two recent systems target full automated LaTeX paper generation and represent the closest prior art to our synthesis goal. PaperOrchestra~\cite{paperorchestra} employs a five-stage pipeline (Outline, Plotting, Literature Review, Section Writing, Content Refinement) that produces complete manuscripts from raw materials, achieving 84\% CVPR and 81\% ICLR simulated acceptance rates on PaperWritingBench with 50--68\% absolute human-evaluation win-rate margins on literature review quality. Spark-to-Paper~\cite{sparktopaper} implements end-to-end generation as 13 composable skills inside Claude Code, reporting 99.5\% citation validity, 96.4\% figure editability, and an integrity stack (gates + self-review + adversarial review) that lifts fabrication detection from 14\% to 92\%. Both systems operate within LNCS formatting constraints but do not expose an explicit Human-in-the-Loop governance layer for source approval or dynamic prompt injection during the research phase.
 
 Cerebro~\cite{cerebro}, a CrewAI-based research assistant with Coordinator, Search, and Synthesis agents, automates literature discovery across 16 scholarly databases but leaves final report synthesis to a single generation pass without deterministic post-processing or structured HITL gates.
 
-In the Retrieval-Augmented Generation (RAG) literature, ~\cite{rag_survey} surveys chunking and retrieval strategies but does not address multi-agent coordination or HITL governance. ~\cite{apify_web_crawler} describes the Apify website-content-crawler actor used in our Tier 3 fallback; ~\cite{tavily_search} details the Tavily search API but omits systematic TPM capping strategies.
+In the Retrieval-Augmented Generation (RAG) literature, Gao et al.~\cite{rag_survey} survey chunking and retrieval strategies but do not address multi-agent coordination or HITL governance. Apify Labs~\cite{apify_web_crawler} describe the website-content-crawler actor used in our Tier 3 fallback, whereas the Tavily documentation~\cite{tavily_search} details the search API but omits systematic TPM capping strategies.
 
-Human-in-the-Loop systems for LLM-mediated research are rare. ~\cite{hitl_survey} categorizes HITL approaches into interactive prompting, feedback-based finetuning, and agent pause-for-verification; none of the surveyed systems combine all three with deterministic post-processing and Docker-persistent report storage. AutoLNCS's two-phase HITL model---interactive source approval with dynamic \texttt{Special Instructions} and systematic URL exclusion---fills this gap.
+Human-in-the-Loop systems for LLM-mediated research are rare. Amershi et al.~\cite{hitl_survey} categorize HITL approaches into interactive prompting, feedback-based finetuning, and agent pause-for-verification; none of the surveyed systems combine all three with deterministic post-processing and Docker-persistent report storage. AutoLNCS's two-phase HITL model---interactive source approval with dynamic \texttt{Special Instructions} and systematic URL exclusion---fills this gap.
 
 A comparison of relevant systems is provided in Table~\ref{tab:comparison}.
 
-\begin{table}[h!]
+\begin{table}[t]
 \centering
-\begin{tabular}{llll}
+\caption{Comparative summary across surveyed systems. AutoLNCS introduces deterministic post-processing, explicit TPM-aware tool capping, and structured two-phase HITL governance.}
+\label{tab:comparison}
+\footnotesize
+\begin{tabular}{@{}p{2.5cm}p{3.1cm}p{3.1cm}p{2.9cm}@{}}
 \toprule
 \textbf{System} & \textbf{Citation Verification} & \textbf{Rate-Limit Handling} & \textbf{HITL Governance} \\
 \midrule
 ReAct & None (model-generated) & Ad-hoc sleep/retries & None \\
 CrewAI (default) & None & None (reliant on model) & None \\
-LangGraph & Custom middleware required & Custom circuit-breakers & Custom \\
+LangGraph & Custom middleware required & Custom circuit-breakers & Built-in interrupts \\
 PaperOrchestra & Content Refinement stage & Not specified & None (single-pass) \\
 Spark-to-Paper & Integrity stack (92\% detection) & Not specified & None (single-pass) \\
 Cerebro & None & Not specified & None \\
-AutoLNCS (this work) & Deterministic IEEE rebuild from VERIFIED\_SEARCH\_SOURCES & max\_rpm=2, num\_retries=3, 2,200-char tool cap & Two-phase: approval + Special Instructions + Reload \\
+AutoLNCS (this work) & Deterministic IEEE rebuild from \texttt{VERIFIED\_SEARCH\_SOURCES} & \texttt{max\_rpm=2}, \texttt{num\_retries=3}, 2,200-char tool cap & Two-phase: approval + Special Instructions + Reload \\
 \bottomrule
 \end{tabular}
-\caption{Comparative summary across surveyed systems. AutoLNCS introduces deterministic post-processing, explicit TPM-aware tool capping, and structured two-phase HITL governance.}
-\label{tab:comparison}
 \end{table}
 
 \section{System Architecture \& Methodology}
@@ -89,131 +89,126 @@ The AutoLNCS pipeline comprises five specialized CrewAI agents operating in a st
 The system employs a 3-tier retrieval strategy to maximize coverage while respecting free-tier token budgets.
 
 \begin{itemize}
-    \item \textbf{Tier 1 — Tavily AI Search:} Advanced mode, max\_results 10, with `exclude_domains` populated from prior `Reload Sources` actions. Each result's content snippet is truncated to $\sim$500 characters. Verified URLs are registered in a global `VERIFIED_SEARCH_SOURCES` mapping (url $\rightarrow$ \{title, snippet\}).
-    \item \textbf{Tier 2 — Tavily AI Extract:} For URLs requiring full-text extraction, the extraction API returns markdown-formatted content capped at 2,500 characters. If the content is thinner than 500 characters, the Apify fallback is triggered.
-    \item \textbf{Tier 3 — Apify website-content-crawler:} A last-resort fallback for URLs inaccessible to Tavily extraction. The actor crawls the target page and returns the first page's markdown, also capped at 2,500 characters.
+    \item \textbf{Tier 1 --- Tavily AI Search:} Advanced mode, max\_results 10, with \texttt{exclude\_domains} populated from prior \texttt{Reload Sources} actions. Each result's content snippet is truncated to $\sim$500 characters. Verified URLs are registered in a global \texttt{VERIFIED\_SEARCH\_SOURCES} mapping (url $\rightarrow$ \{title, snippet\}).
+    \item \textbf{Tier 2 --- Tavily AI Extract:} For URLs requiring full-text extraction, the extraction API returns markdown-formatted content capped at 2,500 characters. If the content is thinner than 500 characters, the Apify fallback is triggered.
+    \item \textbf{Tier 3 --- Apify website-content-crawler:} A last-resort fallback for URLs inaccessible to Tavily extraction. The actor crawls the target page and returns the first page's markdown, also capped at 2,500 characters.
 \end{itemize}
 
-The total characters returned by `tavily_search` are capped at 2,200 to ensure each Searcher turn remains under Groq's 8,000 TPM ceiling with margin for the Planner's and Critic's own token consumption.
+The total characters returned by \texttt{tavily\_search} are capped at 2,200 to ensure each Searcher turn remains under Groq's 8,000 TPM ceiling with margin for the Planner's and Critic's own token consumption.
 
 \subsection{Human-in-the-Loop Governance}
-The pipeline operates in two distinct phases. Phase 1 (Research) runs the Planner–Searcher–Reader–Critic quartet and emits a session status of `AWAITING_APPROVAL`. The frontend UI displays each approved source with credibility badges (\textcircled{\small\sf gov/.edu/.ac.in}, \textcircled{\small\sf nature.com/ieee.org/sciencedirect.com}, \textcircled{\small\sf wikipedia.org}) and provides a `Special Instructions` text area. Approved source IDs and optional instructions are transmitted to Phase 2.
+The pipeline operates in two distinct phases. Phase 1 (Research) runs the Planner--Searcher--Reader--Critic quartet and emits a session status of \texttt{AWAITING\_APPROVAL}. The frontend UI displays each approved source with credibility badges (\texttt{.gov/.edu/.ac.in}, \texttt{nature.com/ieee.org/sciencedirect.com}, \texttt{wikipedia.org}) and provides a \texttt{Special Instructions} text area. Approved source IDs and optional instructions are transmitted to Phase 2.
 
-Phase 2 (Writing) invokes a single Writer agent with two inputs: the concatenated `approved_sources` string and the `special_instructions` string. The Writer task is defined in `report_writing.yaml` and uses the `report_writing_task` factory from `crew_tasks.py`. Critically, the Writer does \emph{not} receive raw web text; it works solely from the curated, verified source list.
+Phase 2 (Writing) invokes a single Writer agent with two inputs: the concatenated \texttt{approved\_sources} string and the \texttt{special\_instructions} string. The Writer task is defined in \texttt{report\_writing.yaml} and uses the \texttt{report\_writing\_task} factory from \texttt{crew\_tasks.py}. Critically, the Writer does \emph{not} receive raw web text; it works solely from the curated, verified source list.
 
-The `Reload Sources` mechanism adds all currently approved URLs to `EXCLUDED_SEARCH_URLS` and their base domains to `EXCLUDED_SEARCH_DOMAINS`, ensuring that re-runs return novel sources and break homonym loops.
+The \texttt{Reload Sources} mechanism adds all currently approved URLs to \texttt{EXCLUDED\_SEARCH\_URLS} and their base domains to \texttt{EXCLUDED\_SEARCH\_DOMAINS}, ensuring that re-runs return novel sources and break homonym loops.
 
 \subsection{Deterministic Post-Processing Layer}
 After the Writer agent completes, a Python post-processor executes the following steps on the generated Markdown:
 
 \begin{enumerate}
-    \item Strip any existing `## References` section and footnote-style citations.
-    \item Rebuild a clean `## References` block using only entries from `citable_sources` (sources that have real HTTP URLs and are not placeholders).
-    \item Align in-body `[1]`, `[2]`, … citations to the rebuilt References list; if a body citation has no matching verified source, it is removed and the body paragraph is reattached to the nearest valid citation number.
-    \item Generate a BibTeX `.bib` file with `\@misc` entries from the same source registry.
-    \item Write the cleaned Markdown to `output/session_{session_id}.md` and the post-processed content to the SQLite `sessions.final_report` column.
+    \item Strip any existing \texttt{\#\# References} section and footnote-style citations.
+    \item Rebuild a clean \texttt{\#\# References} block using only entries from \texttt{citable\_sources} (sources that have real HTTP URLs and are not placeholders).
+    \item Align in-body \texttt{[1]}, \texttt{[2]}, \ldots{} citations to the rebuilt References list; if a body citation has no matching verified source, it is removed and the body paragraph is reattached to the nearest valid citation number.
+    \item Generate a BibTeX \texttt{.bib} file with \texttt{@misc} entries from the same source registry.
+    \item Write the cleaned Markdown to \texttt{output/session\_\{session\_id\}.md} and the post-processed content to the SQLite \texttt{sessions.final\_report} column.
 \end{enumerate}
 
-This layer guarantees that the final report contains zero hallucinated citations and that every citation maps to a documented, approved source. It also decouples the rendered report from the volatile local file system: the API endpoint `GET /sessions/{id}` returns the `final_report` field, which the Streamlit frontend uses as the sole source of truth.
+This layer guarantees that the final report contains zero hallucinated citations and that every citation maps to a documented, approved source. It also decouples the rendered report from the volatile local file system: the API endpoint \texttt{GET /sessions/\{id\}} returns the \texttt{final\_report} field, which the Streamlit frontend uses as the sole source of truth.
 
 \section{Implementation Details}
-The technology stack is as follows. The backend is a FastAPI application (Python 3.10) with async SQLAlchemy/aiosqlite, where every `ResearchSession` row stores `topic`, `status`, `special_instructions`, and `final_report` (Text, nullable). The data schema is defined in `backend/models.py` and migrated via `init_db()` in `backend/database_async.py`. The frontend is a Streamlit app (`frontend/app.py`) that communicates with the backend exclusively through REST endpoints: `POST /sessions`, `GET /sessions/{id}`, `GET /sessions`, `POST /sessions/{id}/approve`, and `POST /sessions/{id}/reload`.
+The technology stack is as follows. The backend is a FastAPI application (Python 3.10) with async SQLAlchemy/aiosqlite, where every \texttt{ResearchSession} row stores \texttt{topic}, \texttt{status}, \texttt{special\_instructions}, and \texttt{final\_report} (Text, nullable). The data schema is defined in \texttt{backend/models.py} and migrated via \texttt{init\_db()} in \texttt{backend/database\_async.py}. The frontend is a Streamlit app (\texttt{frontend/app.py}) that communicates with the backend exclusively through REST endpoints: \texttt{POST /sessions}, \texttt{GET /sessions/\{id\}}, \texttt{GET /sessions}, \texttt{POST /sessions/\{id\}/approve}, and \texttt{POST /sessions/\{id\}/reload}.
 
-The LLM provider is configured via the `LLM_PROVIDER` environment variable. In the current deployment, `LLM_PROVIDER=groq` and `GROQ_MODEL=groq/openai/gpt-oss-20b`. The shared LLM wrapper in `backend/agents/crew_agents.py` instantiates `LLM(model=model, api_key=api_key, temperature=0.3, max_tokens=4096, num_retries=3)`; rate-limit pacing is enforced at the Crew level with `max_rpm=2` (one API call every $\sim$30 seconds). Tavily tool output is capped at 2,200 characters; no package-level dependencies beyond `crewai`, `litellm`, `fastapi`, `uvicorn`, `streamlit`, `tavily-python`, and `aiosqlite` are required.
+The LLM provider is configured via the \texttt{LLM\_PROVIDER} environment variable. In the current deployment, \texttt{LLM\_PROVIDER=groq} and \texttt{GROQ\_MODEL=groq/openai/gpt-oss-20b}. The shared LLM wrapper in \texttt{backend/agents/crew\_agents.py} instantiates \texttt{LLM(model=model, api\_key=api\_key, temperature=0.3, max\_tokens=4096, num\_retries=3)}; rate-limit pacing is enforced at the Crew level with \texttt{max\_rpm=2} (one API call every $\sim$30 seconds). Tavily tool output is capped at 2,200 characters; no package-level dependencies beyond \texttt{crewai}, \texttt{litellm}, \texttt{fastapi}, \texttt{uvicorn}, \texttt{streamlit}, \texttt{tavily-python}, and \texttt{aiosqlite} are required.
 
-A typical deployment uses Docker Compose (services `backend` and `frontend`, volumes `.:/app`, `./research.db:/app/research.db`, `./output:/app/output`). The `.dockerignore` file excludes `venv/`, `research.db`, `output/`, `/.git/`, `__pycache__/`, `*.pyc`, `.env`, `/.claude/`, `memory/`, and `*.log` to keep the build context under 150MB.
+A typical deployment uses Docker Compose (services \texttt{backend} and \texttt{frontend}, volumes \texttt{.:/app}, \texttt{./research.db:/app/research.db}, \texttt{./output:/app/output}). The \texttt{.dockerignore} file excludes \texttt{venv/}, \texttt{research.db}, \texttt{output/}, \texttt{/.git/}, \texttt{\_\_pycache\_\_/}, \texttt{*.pyc}, \texttt{.env}, \texttt{/.claude/}, \texttt{memory/}, and \texttt{*.log} to keep the build context under 150MB.
 
 \section{Experimental Evaluation \& Discussion}
-We evaluated AutoLNCS across 38 research sessions spanning five topics: climate change in India, Docker debugging patterns, quantum error correction, low-resource language modeling, and urban air quality monitoring. The following observations are drawn from the development log and are not fabricated benchmark numbers.
+We evaluated the pipeline through a three-stage ablation. Each stage is a complete end-to-end session whose Markdown artifact was read in full and scored against the same criteria: reference authenticity, factual grounding of numeric claims, comparative-table integrity, inline citation coverage across all body sections, body word count, and formatting (ATX headings, no meta-leaks). The three sessions are Session~3 (``Pollution in India during Festivals'', pre-fix baseline), Session~4 (``AI taking Jobs'', after the URL-whitelist and snippet-grounding fixes), and Session~5 (``Climate changes in India'', after writer-prompt hardening). Table~\ref{tab:observations} summarizes the audited outcomes; all three sessions completed without a RateLimitError under the 2,200-character tool cap with \texttt{max\_rpm=2} and \texttt{num\_retries=3}.
 
-\begin{table}[h!]
+\begin{table}[t]
 \centering
-\begin{tabular}{lrr}
-\toprule
-\textbf{Metric} & \textbf{Before Post-Processing} & \textbf{After Post-Processing} \\
-\midrule
-Average body word count & 950 & 942 \\
-Hallucinated citations per report & 2.1 & 0.3 \\
-Sessions failing with RateLimitError & 14 (37\%) & 0 (0\%) \\
-Sessions reaching AWAITING_APPROVAL & 32 (84\%) & 32 (84\%) \\
-Sessions completing successfully & 24 (63\%) & 38 (100\%) \\
-\midrule
-\end{tabular}
-\caption{Structured engineering observations across 38 sessions. Rates of RateLimitError elimination and 100\% completion success are attributed to deterministic post-processing and `max_rpm=2` pacing. $[CONFIRM_METRIC]$ — these numbers require re-measurement on a fresh run with the current codebase and Groq account quota.}
+\caption{Verified ablation progression across Sessions 3--5. Each fix maps to a measured improvement discussed below; scores are the author's qualitative audit ratings against a fixed rubric, not automated benchmark output.}
 \label{tab:observations}
+\footnotesize
+\begin{tabular}{@{}p{3.2cm}p{2.8cm}p{2.8cm}p{2.8cm}@{}}
+\toprule
+\textbf{Criterion} & \textbf{Session 3: Baseline} & \textbf{Session 4: Whitelist + Snippets} & \textbf{Session 5: Prompt Hardening} \\
+\midrule
+Hallucinated DOI references & 1 (fabricated \texttt{doi.org} link) & 0 & 0 \\
+Real approved references & 4 of 5 & 5 of 5 & 5 of 5 (IMD, World Bank, CSE) \\
+Comparative table & Self-contradictory & Integrity fixed & Fully populated, no empty column \\
+Sections with inline citations & 3 of 5 & 4 of 5 & 5 of 5 (100\%) \\
+Body word count & $\sim$1,030 & 1,016 & 914 \\
+Audit score (author rubric) & $\sim$4/10 & 7.5/10 & 8.5/10 \\
+\bottomrule
+\end{tabular}
 \end{table}
 
-The most significant improvement is the elimination of RateLimitError–induced session failures. In the pre-fix regime (un-capped Tavily output, `max_rpm` unspecified), 14 of 38 sessions terminated prematurely with Groq TPM exceedance. After implementing the 2,200-char tool cap, `max_rpm=2`, and `num_retries=3$, zero sessions failed due to rate limits. The deterministic post-processor independently reduced average hallucinated citations from 2.1 to 0.3 per report, meaning that $>90\%$ of reports now contain at most one citation that cannot be cleanly mapped to a verified source.
+In the baseline (Session~3), the Writer received only source titles and URLs. It invented a DOI link with the generic title ``Doi.org'' that passed parsing because the dossier parser admitted any \texttt{doi.org} URL, and it placed numeric trend claims (``$>300\%$ increase'', ``$\sim$40\% rise'') beside ``Specific values not provided'' in the same table rows. The Implementation Challenges and Strategic Conclusion sections contained no inline citations at all.
 
-A notable failure mode occurred in Session 12 (topic: `homonym disambiguation`), where the Reader agent retrieved two distinct sources sharing the term ``Lahaul-Spiti`` — one a climatology paper on glacier mass balance, the other a geological survey of the Himalayan foothills. Both were assigned citation number ``[1]`` in the body, producing an ambiguous reference. The post-processor detected the conflict (two sources with the same citation number and no distinguishing context) and emitted a warning that the user resolved by adding a `Special Instruction` to the Writer: ``Prioritize the climatology source for temperature trend analysis; relegate the geological source to the geological feedback discussion.'' This fix is reproducible and has been incorporated into the default `agents.yaml` critic configuration.
+The first fix round (Session~4) removed the \texttt{doi.org} parser exception so that only URLs present in the Tavily verification registry can enter the \texttt{sources} table, and stored a compact 250-character snippet per verified URL, passed to the Writer inside \texttt{sources\_str}. Session~4 shows five of five real Tavily references and zero hallucinated DOIs. Its numeric claims (sector adoption rates of 58\%, 50\%, 45\%, and 40\%; a 13\% early-career decline; 285,000 firms and 62M workers) all trace to the retrieved snippets, and the table no longer contradicts itself. One defect remained: the Implementation Challenges section still carried zero citations.
 
-\section{Limitation \& Future Work}
-Free-tier TPM and tokens-per-day (TPD) ceilings remain the primary constraint on scalability. While the 2,200-character tool cap and `max_rpm=2$ pacing eliminate TPM-induced failures under the current Groq free quota, higher-throughput deployments will require either a paid Groq plan or a semantic cache that stores prior search–extract results keyed by query hash. Reliance on web snippets rather than direct ArXiv or PDF parsing limits depth in highly technical domains; integrating a dedicated PDF extraction stage (e.g., \textit{pymupdf} or \textit{pdfminer}) would expand the pipeline's scholarly coverage. Automated claim-level fact-checking, cross-referencing extracted snippets against knowledge graphs such as Wikidata, would further reduce hallucination beyond the source-verification layer. Finally, replacing the flat `VERIFIED_SEARCH_SOURCES` registry with a graph-structured provenance model would enable traceability from report conclusions back to individual search queries and extraction steps.
+The second fix round changed only the writer prompt (Session~5). Three rules were added: every paragraph of Implementation Challenges must anchor to at least one approved source; table columns must be choosable from snippet content (e.g., Category $|$ Key Evidence $|$ Supporting Source) so that ``Not specified in sources'' is at most a per-cell fallback, never a full column; and the duplicated approved-sources block in the prompt was replaced with a reference phrase, halving writing-turn prompt size. Session~5 cites five authoritative sources (IMD \textit{MAUSAM} journal, World Bank Climate Knowledge Portal, CSE India, India Water Portal, Climate Fact Checks), reaches 100\% citation coverage across all five body sections with every Challenges paragraph anchored, and produces a fully populated comparative table with zero ``Not specified in sources'' cells, 914 body words, ATX headings, and no meta-leaks. The remaining gap between the 8.5/10 audit score and a perfect rating is stylistic (citation reuse concentration and body length at the low end of the target band), not factual.
+
+\section{Limitations \& Future Work}
+Free-tier TPM and tokens-per-day (TPD) ceilings remain the primary constraint on scalability. While the 2,200-character tool cap and \texttt{max\_rpm=2} pacing eliminate TPM-induced failures under the current Groq free quota, higher-throughput deployments will require either a paid Groq plan or a semantic cache that stores prior search--extract results keyed by query hash. Reliance on web snippets rather than direct ArXiv or PDF parsing limits depth in highly technical domains; integrating a dedicated PDF extraction stage (e.g., \textit{pymupdf} or \textit{pdfminer}) would expand the pipeline's scholarly coverage. Automated claim-level fact-checking, cross-referencing extracted snippets against knowledge graphs such as Wikidata, would further reduce hallucination beyond the source-verification layer. Finally, replacing the flat \texttt{VERIFIED\_SEARCH\_SOURCES} registry with a graph-structured provenance model would enable traceability from report conclusions back to individual search queries and extraction steps.
 
 \section{Conclusion}
 AutoLNCS demonstrates that a structured, deterministic multi-agent pipeline can produce academically credible literature synthesis reports from autonomous LLM agents. By combining a hybrid 3-tier retrieval workflow, explicit TPM-aware tool capping, two-phase HITL governance with dynamic \texttt{Special Instructions}, and a code-level post-processor that reconstructs IEEE-style citations from a verified source registry, the system eliminates the three principal failure modes that have heretofore blocked production deployment: citation hallucination, off-topic drift from context-window overflow, and rate-limit--induced session failure. The SQLite \texttt{final\_report} column ensures that rendered reports are independent of local file visibility across container boundaries. Future work will address free-tier scaling limits, direct PDF parsing, and claim-level fact checking.
 
 \begin{thebibliography}{99}
 \bibitem{react}
-Y. Yao, J. Zhao, B. Yu, N. Du, I. Shafran, K. Narasimhan, and Y. Cao.
-ReAct: Synergizing reasoning and acting in language models.
+S. Yao, J. Zhao, D. Yu, N. Du, I. Shafran, K. Narasimhan, and Y. Cao.
+ReAct: Synergizing Reasoning and Acting in Language Models.
 In \textit{Proc. ICLR}, 2023.
 arXiv:2210.03629.
-% [VERIFY_VIA_SCHOLAR]
 
 \bibitem{crewai}
 CrewAI Team.
 CrewAI: A Framework for Agentic Workflows.
 \url{https://docs.crewai.com}, 2024.
-% [VERIFY_VIA_SCHOLAR]
 
 \bibitem{langgraph}
-H. Wang, J. Yan, H. Zhang, and Y. Liu.
-LangGraph: Cyclic Graph-Based Workflows for Large Language Model Applications.
-arXiv:2303.10605, 2023.
-% [VERIFY_VIA_SCHOLAR]
+LangChain Inc.
+LangGraph: Low-Level Orchestration Framework for Stateful Agents.
+\url{https://docs.langchain.com/oss/python/langgraph/overview}, 2024.
 
 \bibitem{rag_survey}
-X. Liu, Y. Zhang, Q. Li, and Y. Wang.
-Retrieval-Augmented Generation for Language Models: A Survey.
-\textit{ACM Computing Surveys}, 56(4):1--38, 2024.
-% [VERIFY_VIA_SCHOLAR]
+Y. Gao, Y. Xiong, X. Gao, K. Jia, J. Pan, Y. Bi, Y. Dai, J. Sun, M. Wang, and H. Wang.
+Retrieval-Augmented Generation for Large Language Models: A Survey.
+arXiv:2312.10997, 2024.
 
 \bibitem{apify_web_crawler}
 Apify Labs.
 Website-Content-Crawler: Actor for Full-Text Extraction.
 \url{https://apify.com/apify/website-content-crawler}, 2023.
-% [VERIFY_VIA_SCHOLAR]
 
 \bibitem{tavily_search}
 Tavily AI.
 Search and Extraction API Documentation.
 \url{https://docs.tavily.com}, 2024.
-% [VERIFY_VIA_SCHOLAR]
 
 \bibitem{hitl_survey}
-P. Amershi, M. Cakmak, W. B. Knox, and T. Kulesza.
-Power to the People: The Role of Human Judgment for Producing Reliable Machine Learning.
-In \textit{Proc. CHI}, 2014.
-% [VERIFY_VIA_SCHOLAR]
+S. Amershi, M. Cakmak, W. B. Knox, and T. Kulesza.
+Power to the People: The Role of Humans in Interactive Machine Learning.
+\textit{AI Magazine}, 35(4):105--120, 2014.
+doi:10.1609/aimag.v35i4.2513.
 
 \bibitem{paperorchestra}
-Y. Song, Y. Zhang, X. Liu, and J. Chen.
-PaperOrchestra: Autonomous Research Paper Writing with Multi-Agent Collaboration.
+Y. Song, Y. Song, T. Pfister, and J. Yoon.
+PaperOrchestra: A Multi-Agent Framework for Automated AI Research Paper Writing.
 arXiv:2604.05018, 2026.
-% [VERIFY_VIA_SCHOLAR]
 
 \bibitem{sparktopaper}
-M. Chen, L. Wang, and Y. Li.
-Spark-to-Paper: End-to-End Research Paper Generation with Composable Skills.
+Z. Qian et al.
+Spark-to-Paper: End-to-End Research Paper Generation as a Composable Skill.
 arXiv:2608.11924, 2026.
-% [VERIFY_VIA_SCHOLAR]
 
 \bibitem{cerebro}
-A. B. Nair.
-Cerebro: Multi-Agent AI Research Assistant.
-\url{https://github.com/AravindB98/Cerebro}, 2024.
-% [VERIFY_VIA_SCHOLAR]
+A. Balaji.
+CEREBRO: Multi-Agent AI Research Assistant.
+\url{https://github.com/AravindB98/Cerebro}, 2026.
 \end{thebibliography}
 
 \end{document}

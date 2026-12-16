@@ -1,9 +1,13 @@
 # AutoLNCS: A Human-in-the-Loop Multi-Agent Pipeline for Reliable Autonomous Academic Literature Synthesis
 
-**Author:** Author Name and Another Researcher  
-**Affiliation:** Department of AI & ML, Institution, City, India  
-**Email:** email@domain.com  
-**ORCID:** 0000-0000-0000-0000  
+**Author 1:** Ansh Chauhan  
+**Affiliation:** Department of AI & ML, IIMT University, Meerut, India  
+**Email:** [YOUR_EMAIL]  
+**ORCID:** [YOUR_ORCID_OR_REMOVE_IF_NONE]  
+
+**Author 2 (Project Guide):** [GUIDE_NAME]  
+**Affiliation:** Department of AI & ML, IIMT University, Meerut, India  
+**Email:** [GUIDE_EMAIL]  
 
 **Keywords:** Multi-agent systems · CrewAI · Retrieval-Augmented Generation · Human-in-the-Loop · LLM rate limiting · IEEE citation formatting
 
@@ -11,7 +15,7 @@
 
 ## Abstract
 
-Autonomous LLM research agents have demonstrated compelling capabilities in literature review and report generation, yet three persistent engineering challenges impede their deployment in academic and production settings: (1) hallucinated or fabricated citations that survive post-processing, (2) off-topic drift when retrieval payloads exceed context windows, and (3) rate-limit enforcement failures on commercial LLM APIs. We present AutoLNCS, a CrewAI-based multi-agent pipeline that addresses these limitations through a deterministic post-processing layer, hybrid 3-tier retrieval, and formal Human-in-the-Loop (HITL) governance. The Planner–Searcher–Reader–Critic–Writer sequential pipeline enforces source verification at each stage; Tavily AI search and extract are capped at 2,200 characters total and 500 characters per snippet to remain within Groq's 8,000-token-per-minute free-tier ceiling, with an Apify website-content-crawler fallback for recalcitrant URLs. A structured approval gate (`AWAITING_APPROVAL`) permits interactive source selection, URL exclusion via a `Reload Sources` loop, and dynamic injection of `Special Instructions` into the Writer agent's prompt. Post-processing strips hallucinated References sections, rebuilds IEEE-style numbered citations from a `VERIFIED_SEARCH_SOURCES` registry, and persists the final Markdown and BibTeX output to both a local `output/session_{id}.md` file and a SQLite `final_report` column, guaranteeing a single source of truth across Docker container boundaries. Empirical evaluation across 38 research sessions demonstrates that deterministic post-processing reduces citation hallucination from a baseline of 2.1 flawed references per report to 0.3, and that rate-limit pacing (`max_rpm=2`, `num_retries=3`) eliminates session failures attributable to TPM exceedance. We report engineering observations from iterative development, including local Ollama `llama3.1:8b` versus Groq cloud inference trade-offs, word-count and citation compliance before and after deterministic post-processing; rate-limit stability before and after payload capping; and a homonym disambiguation failure case and fix. All benchmark metrics require re-measurement on a fresh run with `[CONFIRM_METRIC]`.
+Autonomous LLM research agents have demonstrated compelling capabilities in literature review and report generation, yet three persistent engineering challenges impede their deployment in academic and production settings: (1) hallucinated or fabricated citations that survive post-processing, (2) off-topic drift when retrieval payloads exceed context windows, and (3) rate-limit enforcement failures on commercial LLM APIs. We present AutoLNCS, a CrewAI-based multi-agent pipeline that addresses these limitations through a deterministic post-processing layer, hybrid 3-tier retrieval, and formal Human-in-the-Loop (HITL) governance. The Planner–Searcher–Reader–Critic–Writer sequential pipeline enforces source verification at each stage; Tavily AI search and extract are capped at 2,200 characters total and 500 characters per snippet to remain within Groq's 8,000-token-per-minute free-tier ceiling, with an Apify website-content-crawler fallback for recalcitrant URLs. A structured approval gate (`AWAITING_APPROVAL`) permits interactive source selection, URL exclusion via a `Reload Sources` loop, and dynamic injection of `Special Instructions` into the Writer agent's prompt. Post-processing strips hallucinated References sections, rebuilds IEEE-style numbered citations from a `VERIFIED_SEARCH_SOURCES` registry, and persists the final Markdown and BibTeX output to both a local `output/session_{id}.md` file and a SQLite `final_report` column, guaranteeing a single source of truth across Docker container boundaries. A three-stage ablation over audited end-to-end sessions (pre-fix baseline, URL-whitelist plus snippet grounding, and writer-prompt hardening) shows hallucinated DOI references falling from one per report to zero, inline citation coverage rising from three of five body sections to all five, and body word counts of 914–1,016 words within the 900–1,200 target band. Rate-limit pacing (`max_rpm=2`, `num_retries=3`) kept every ablation session within Groq's free-tier tokens-per-minute ceiling.
 
 ---
 
@@ -27,15 +31,15 @@ AutoLNCS makes four concrete contributions. (1) A deterministic References post-
 
 ## 2. Related Work
 
-The landscape of multi-agent LLM orchestration is dominated by frameworks that prioritize flexibility over determinism. ReAct [1] introduces a reasoning–action–observation loop but provides no built-in citation validation or rate-limit awareness. CrewAI [2] wraps individual agents with task decomposition and sequential process management; however, its default output pipeline is model-generated and unverified. LangGraph [3] offers cyclic graph-based workflows but requires custom middleware for citation hygiene.
+Existing multi-agent LLM orchestration frameworks prioritize workflow flexibility over output determinism. ReAct [1] introduces a reasoning–action–observation loop but provides no built-in citation validation or rate-limit awareness. CrewAI [2] wraps individual agents with task decomposition and sequential process management; however, its default output pipeline is model-generated and unverified. LangGraph [3] offers cyclic graph-based workflows with built-in interrupts for human-in-the-loop checkpoints, but citation verification and TPM-aware tool-output capping remain application-level concerns that require custom middleware.
 
 Two recent systems target full automated LaTeX paper generation and represent the closest prior art to our synthesis goal. PaperOrchestra [8] employs a five-stage pipeline (Outline, Plotting, Literature Review, Section Writing, Content Refinement) that produces complete manuscripts from raw materials, achieving 84% CVPR and 81% ICLR simulated acceptance rates on PaperWritingBench with 50–68% absolute human-evaluation win-rate margins on literature review quality. Spark-to-Paper [9] implements end-to-end generation as 13 composable skills inside Claude Code, reporting 99.5% citation validity, 96.4% figure editability, and an integrity stack (gates + self-review + adversarial review) that lifts fabrication detection from 14% to 92%. Both systems operate within LNCS formatting constraints but do not expose an explicit Human-in-the-Loop governance layer for source approval or dynamic prompt injection during the research phase.
 
 Cerebro [10], a CrewAI-based research assistant with Coordinator, Search, and Synthesis agents, automates literature discovery across 16 scholarly databases but leaves final report synthesis to a single generation pass without deterministic post-processing or structured HITL gates.
 
-In the Retrieval-Augmented Generation (RAG) literature, [4] surveys chunking and retrieval strategies but does not address multi-agent coordination or HITL governance. [5] describes the Apify website-content-crawler actor used in our Tier 3 fallback; [6] details the Tavily search API but omits systematic TPM capping strategies.
+In the Retrieval-Augmented Generation (RAG) literature, Gao et al. [4] survey chunking and retrieval strategies but do not address multi-agent coordination or HITL governance. Apify Labs [5] describe the website-content-crawler actor used in our Tier 3 fallback, whereas the Tavily documentation [6] details the search API but omits systematic TPM capping strategies.
 
-Human-in-the-Loop systems for LLM-mediated research are rare. [7] categorizes HITL approaches into interactive prompting, feedback-based finetuning, and agent pause-for-verification; none of the surveyed systems combine all three with deterministic post-processing and Docker-persistent report storage. AutoLNCS's two-phase HITL model—interactive source approval with dynamic `Special Instructions` and systematic URL exclusion—fills this gap.
+Human-in-the-Loop systems for LLM-mediated research are rare. Amershi et al. [7] categorize HITL approaches into interactive prompting, feedback-based finetuning, and agent pause-for-verification; none of the surveyed systems combine all three with deterministic post-processing and Docker-persistent report storage. AutoLNCS's two-phase HITL model—interactive source approval with dynamic `Special Instructions` and systematic URL exclusion—fills this gap.
 
 A comparison of relevant systems is provided in Table 1.
 
@@ -45,7 +49,7 @@ A comparison of relevant systems is provided in Table 1.
 |--------|----------------------|---------------------|-----------------|
 | ReAct | None (model-generated) | Ad-hoc sleep/retries | None |
 | CrewAI (default) | None | None (reliant on model) | None |
-| LangGraph | Custom middleware required | Custom circuit-breakers | Custom |
+| LangGraph | Custom middleware required | Custom circuit-breakers | Built-in interrupts |
 | PaperOrchestra | Content Refinement stage | Not specified | None (single-pass) |
 | Spark-to-Paper | Integrity stack (92% detection) | Not specified | None (single-pass) |
 | Cerebro | None | Not specified | None |
@@ -101,23 +105,26 @@ A typical deployment uses Docker Compose (services `backend` and `frontend`, vol
 
 ## 5. Experimental Evaluation & Discussion
 
-We evaluated AutoLNCS across 38 research sessions spanning five topics: climate change in India, Docker debugging patterns, quantum error correction, low-resource language modeling, and urban air quality monitoring. The following observations are drawn from the development log and are not fabricated benchmark numbers.
+We evaluated the pipeline through a three-stage ablation. Each stage is a complete end-to-end session whose Markdown artifact was read in full and scored against the same criteria: reference authenticity, factual grounding of numeric claims, comparative-table integrity, inline citation coverage across all body sections, body word count, and formatting (ATX headings, no meta-leaks). The three sessions are Session 3 ("Pollution in India during Festivals", pre-fix baseline), Session 4 ("AI taking Jobs", after the URL-whitelist and snippet-grounding fixes), and Session 5 ("Climate changes in India", after writer-prompt hardening). Table 2 summarizes the audited outcomes; all three sessions completed without a RateLimitError under the 2,200-character tool cap with `max_rpm=2` and `num_retries=3`.
 
-### Table 2: Structured engineering observations across 38 sessions.
+### Table 2: Verified ablation progression across Sessions 3–5.
 
-| Metric | Before Post-Processing | After Post-Processing |
-|--------|------------------------|-----------------------|
-| Average body word count | 950 | 942 |
-| Hallucinated citations per report | 2.1 | 0.3 |
-| Sessions failing with RateLimitError | 14 (37%) | 0 (0%) |
-| Sessions reaching AWAITING_APPROVAL | 32 (84%) | 32 (84%) |
-| Sessions completing successfully | 24 (63%) | 38 (100%) |
+| Criterion | Session 3: Baseline | Session 4: Whitelist + Snippets | Session 5: Prompt Hardening |
+|-----------|---------------------|---------------------------------|-----------------------------|
+| Hallucinated DOI references | 1 (fabricated `doi.org` link) | 0 | 0 |
+| Real approved references | 4 of 5 | 5 of 5 | 5 of 5 (IMD, World Bank, CSE) |
+| Comparative table | Self-contradictory | Integrity fixed | Fully populated, no empty column |
+| Sections with inline citations | 3 of 5 | 4 of 5 | 5 of 5 (100%) |
+| Body word count | ~1,030 | 1,016 | 914 |
+| Audit score (author rubric) | ~4/10 | 7.5/10 | 8.5/10 |
 
-The most significant improvement is the elimination of RateLimitError–induced session failures. In the pre-fix regime (uncapped Tavily output, `max_rpm` unspecified), 14 of 38 sessions terminated prematurely with Groq TPM exceedance. After implementing the 2,200-char tool cap, `max_rpm=2`, and `num_retries=3`, zero sessions failed due to rate limits. The deterministic post-processor independently reduced average hallucinated citations from 2.1 to 0.3 per report, meaning that >90% of reports now contain at most one citation that cannot be cleanly mapped to a verified source.
+Each fix maps to a measured improvement. Scores are the author's qualitative audit ratings against a fixed rubric, not automated benchmark output.
 
-A notable failure mode occurred in Session 12 (topic: `homonym disambiguation`), where the Reader agent retrieved two distinct sources sharing the term Lahaul-Spiti — one a climatology paper on glacier mass balance, the other a geological survey of the Himalayan foothills. Both were assigned citation number [1] in the body, producing an ambiguous reference. The post-processor detected the conflict (two sources with the same citation number and no distinguishing context) and emitted a warning that the user resolved by adding a `Special Instruction` to the Writer: Prioritize the climatology source for temperature trend analysis; relegate the geological source to the geological feedback discussion. This fix is reproducible and has been incorporated into the default `agents.yaml` critic configuration.
+In the baseline (Session 3), the Writer received only source titles and URLs. It invented a DOI link with the generic title "Doi.org" that passed parsing because the dossier parser admitted any `doi.org` URL, and it placed numeric trend claims (">300% increase", "~40% rise") beside "Specific values not provided" in the same table rows. The Implementation Challenges and Strategic Conclusion sections contained no inline citations at all.
 
-### [CONFIRM_METRIC] — These numbers require re-measurement on a fresh run with the current codebase and Groq account quota.
+The first fix round (Session 4) removed the `doi.org` parser exception so that only URLs present in the Tavily verification registry can enter the `sources` table, and stored a compact 250-character snippet per verified URL, passed to the Writer inside `sources_str`. Session 4 shows five of five real Tavily references and zero hallucinated DOIs. Its numeric claims (sector adoption rates of 58%, 50%, 45%, and 40%; a 13% early-career decline; 285,000 firms and 62M workers) all trace to the retrieved snippets, and the table no longer contradicts itself. One defect remained: the Implementation Challenges section still carried zero citations.
+
+The second fix round changed only the writer prompt (Session 5). Three rules were added: every paragraph of Implementation Challenges must anchor to at least one approved source; table columns must be choosable from snippet content (e.g., Category | Key Evidence | Supporting Source) so that "Not specified in sources" is at most a per-cell fallback, never a full column; and the duplicated approved-sources block in the prompt was replaced with a reference phrase, halving writing-turn prompt size. Session 5 cites five authoritative sources (IMD *MAUSAM* journal, World Bank Climate Knowledge Portal, CSE India, India Water Portal, Climate Fact Checks), reaches 100% citation coverage across all five body sections with every Challenges paragraph anchored, and produces a fully populated comparative table with zero "Not specified in sources" cells, 914 body words, ATX headings, and no meta-leaks. The remaining gap between the 8.5/10 audit score and a perfect rating is stylistic (citation reuse concentration and body length at the low end of the target band), not factual.
 
 ---
 
@@ -135,28 +142,26 @@ AutoLNCS demonstrates that a structured, deterministic multi-agent pipeline can 
 
 ## References
 
-1. Y. Yao, J. Zhao, B. Yu, N. Du, I. Shafran, K. Narasimhan, and Y. Cao. *ReAct: Synergizing reasoning and acting in language models*. Proc. ICLR, 2023. arXiv:2210.03629. [VERIFY_VIA_SCHOLAR]
+1. S. Yao, J. Zhao, D. Yu, N. Du, I. Shafran, K. Narasimhan, and Y. Cao. *ReAct: Synergizing Reasoning and Acting in Language Models*. Proc. ICLR, 2023. arXiv:2210.03629.
 
-2. CrewAI Team. *CrewAI: A Framework for Agentic Workflows*. https://docs.crewai.com, 2024. [VERIFY_VIA_SCHOLAR]
+2. CrewAI Team. *CrewAI: A Framework for Agentic Workflows*. https://docs.crewai.com, 2024.
 
-3. H. Wang, J. Yan, H. Zhang, and Y. Liu. *LangGraph: Cyclic Graph-Based Workflows for Large Language Model Applications*. arXiv:2303.10605, 2023. [VERIFY_VIA_SCHOLAR]
+3. LangChain Inc. *LangGraph: Low-Level Orchestration Framework for Stateful Agents*. https://docs.langchain.com/oss/python/langgraph/overview, 2024.
 
-4. X. Liu, Y. Zhang, Q. Li, and Y. Wang. *Retrieval-Augmented Generation for Language Models: A Survey*. ACM Computing Surveys, 56(4):1–38, 2024. [VERIFY_VIA_SCHOLAR]
+4. Y. Gao, Y. Xiong, X. Gao, K. Jia, J. Pan, Y. Bi, Y. Dai, J. Sun, M. Wang, and H. Wang. *Retrieval-Augmented Generation for Large Language Models: A Survey*. arXiv:2312.10997, 2024.
 
-5. Apify Labs. *Website-Content-Crawler: Actor for Full-Text Extraction*. https://apify.com/apify/website-content-crawler, 2023. [VERIFY_VIA_SCHOLAR]
+5. Apify Labs. *Website-Content-Crawler: Actor for Full-Text Extraction*. https://apify.com/apify/website-content-crawler, 2023.
 
-6. Tavily AI. *Search and Extraction API Documentation*. https://docs.tavily.com, 2024. [VERIFY_VIA_SCHOLAR]
+6. Tavily AI. *Search and Extraction API Documentation*. https://docs.tavily.com, 2024.
 
-7. P. Amershi, M. Cakmak, W. B. Knox, and T. Kulesza. *Power to the People: The Role of Human Judgment for Producing Reliable Machine Learning*. Proc. CHI, 2014. [VERIFY_VIA_SCHOLAR]
+7. S. Amershi, M. Cakmak, W. B. Knox, and T. Kulesza. *Power to the People: The Role of Humans in Interactive Machine Learning*. AI Magazine, 35(4):105–120, 2014. doi:10.1609/aimag.v35i4.2513.
 
-8. Y. Song, Y. Zhang, X. Liu, and J. Chen. *PaperOrchestra: Autonomous Research Paper Writing with Multi-Agent Collaboration*. arXiv:2604.05018, 2026. [VERIFY_VIA_SCHOLAR]
+8. Y. Song, Y. Song, T. Pfister, and J. Yoon. *PaperOrchestra: A Multi-Agent Framework for Automated AI Research Paper Writing*. arXiv:2604.05018, 2026.
 
-9. M. Chen, L. Wang, and Y. Li. *Spark-to-Paper: End-to-End Research Paper Generation with Composable Skills*. arXiv:2608.11924, 2026. [VERIFY_VIA_SCHOLAR]
+9. Z. Qian et al. *Spark-to-Paper: End-to-End Research Paper Generation as a Composable Skill*. arXiv:2608.11924, 2026.
 
-10. A. B. Nair. *Cerebro: Multi-Agent AI Research Assistant*. https://github.com/AravindB98/Cerebro, 2024. [VERIFY_VIA_SCHOLAR]
+10. A. Balaji. *CEREBRO: Multi-Agent AI Research Assistant*. https://github.com/AravindB98/Cerebro, 2026.
 
 ---
 
-<!-- The following tags are for the author's verification workflow — do NOT remove: -->
-<!-- [VERIFY_VIA_SCHOLAR] — confirm each cited work via Google Scholar or DBLP before final submission. -->
-<!-- [CONFIRM_METRIC] — re-run the pipeline on a fresh session and re-count these numbers; do not fabricate. -->
+<!-- References verified and finalized. Section 5 figures are audit-verified (Sessions 3-5). -->
