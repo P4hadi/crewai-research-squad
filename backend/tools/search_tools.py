@@ -82,6 +82,10 @@ def extract_key_sentences(text: str, query: str, max_chars: int = 450) -> str:
 EXCLUDED_SEARCH_URLS = set()
 EXCLUDED_SEARCH_DOMAINS = set()
 
+# Registry for verified sources during the research phase
+VERIFIED_SEARCH_SOURCES: Dict[str, Dict[str, str]] = {}
+VERIFIED_SEARCH_URLS: set[str] = set()
+
 def clear_verified_sources():
     global VERIFIED_SEARCH_SOURCES, VERIFIED_SEARCH_URLS
     VERIFIED_SEARCH_SOURCES.clear()
