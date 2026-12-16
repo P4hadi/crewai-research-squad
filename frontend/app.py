@@ -147,17 +147,31 @@ else:
             body_only = re.split(r'\n#{2,3}\s*References', report_content, flags=re.IGNORECASE)[0]
             word_count = len(re.sub(r'https?://\S+', '', body_only).split())
             st.markdown(f"📄 **{word_count} words**")
-            col_dl1, col_dl2 = st.columns(2)
+            col_dl1, col_dl2, col_dl3 = st.columns(3)
             with col_dl1:
-                st.download_button("📥 Download Review (.md)", report_content, file_name="literature_review.md", use_container_width=True)
+                st.download_button("📄 MD", report_content, file_name="review.md", use_container_width=True)
             with col_dl2:
                 bib_path = output_path.replace(".md", ".bib")
                 if os.path.exists(bib_path):
                     with open(bib_path, "r", encoding="utf-8", errors="replace") as f:
                         bib_content = f.read()
-                    st.download_button("📚 Download Citations (.bib)", bib_content, file_name="references.bib", use_container_width=True)
+                    st.download_button("📚 Bib", bib_content, file_name="refs.bib", use_container_width=True)
                 else:
-                    st.button("📚 No Citations Found", disabled=True, use_container_width=True)
+                    st.button("📚 Bib", disabled=True, use_container_width=True)
+            with col_dl3:
+                if st.button("📑 PDF", use_container_width=True):
+                    try:
+                        pdf_resp = requests.get(f"{BACKEND_URL}/sessions/{session_id}/export/pdf", timeout=30)
+                        if pdf_resp.status_code == 200:
+                            st.download_button(
+                                "📄 Click to Save PDF", pdf_resp.content,
+                                file_name=f"session_{session_id}_report.pdf",
+                                mime="application/pdf", use_container_width=True,
+                            )
+                        else:
+                            st.error(f"⚠️ PDF export failed (HTTP {pdf_resp.status_code}): {pdf_resp.text[:200]}")
+                    except requests.exceptions.RequestException as e:
+                        st.error(f"⚠️ Could not reach backend for PDF export:\n\n{e}")
 
     # Live Logging & Document Stream
     log_file = "output/crew_execution.log"

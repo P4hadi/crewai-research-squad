@@ -1,8 +1,10 @@
 from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks
+from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy import delete
 from .database_async import AsyncSessionLocal, init_db, ResearchSession, Source, Article
+from .pdf_exporter import generate_report_pdf
 from backend.tools.search_tools import VERIFIED_SEARCH_URLS, VERIFIED_SEARCH_SOURCES, EXCLUDED_SEARCH_URLS, EXCLUDED_SEARCH_DOMAINS
 from datetime import datetime, timezone
 from .models import SessionCreate, SourceResponse, SourceApprove, SessionStatus
@@ -422,6 +424,23 @@ async def get_session(session_id: int, db: AsyncSession = Depends(get_db)):
 async def get_sources(session_id: int, db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(Source).filter(Source.session_id == session_id))
     return result.scalars().all()
+
+@app.get("/sessions/{session_id}/export/pdf")
+async def export_session_pdf(session_id: int, db: AsyncSession = Depends(get_db)):
+    session = await db.get(ResearchSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if not session.final_report or not session.final_report.strip():
+        raise HTTPException(status_code=404, detail="No report available for this session yet")
+    result = await db.execute(select(Source).filter(Source.session_id == session_id))
+    approved = [s for s in result.scalars().all() if s.status == "approved"]
+    metrics = compute_integrity_metrics(session.final_report, approved)
+    pdf_bytes = generate_report_pdf(session.topic, session.final_report, metrics)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="session_{session_id}_report.pdf"'},
+    )
 
 @app.get("/sessions", response_model=list[SessionStatus])
 async def list_sessions(db: AsyncSession = Depends(get_db)):
