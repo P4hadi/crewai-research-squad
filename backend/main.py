@@ -291,7 +291,8 @@ async def _run_research_phase_token_saver(topic: str) -> str:
     Returns a formatted string compatible with parse_dossier_to_sources.
     """
     # ── Step A: Planner (1 LLM call, max_tokens=200) ─────────────────────────────────
-    raw_planner = _run_planner(topic)
+    # Wrap blocking Planner LLM call in asyncio.to_thread to avoid blocking FastAPI event loop
+    raw_planner = await asyncio.to_thread(_run_planner, topic)
     queries = _parse_planner_queries(raw_planner, topic)
     logger.info(f"[TOKEN-SAVER] Planner returned {len(queries)} queries for '{topic}': {queries}")
 
@@ -301,40 +302,42 @@ async def _run_research_phase_token_saver(topic: str) -> str:
     seen_urls = set()
     blocked_domains = set(DEFAULT_BLOCKED_DOMAINS) | set(EXCLUDED_SEARCH_DOMAINS)
 
-    for query in queries:
-        try:
-            # Use plain Python helper to avoid CrewAI Tool wrapper issues
-            search_text = execute_tavily_search(query)
-        except Exception as exc:
-            logger.warning(f"[TOKEN-SAVER] Tavily search failed for query '{query}': {exc}")
-            continue
-
-        # Parse the formatted results to extract URL/title/snippet per result block
-        blocks = re.split(r'\n### Result \d+:\s*', search_text)
-        for block in blocks[1:]:  # skip pre-first-result text (e.g. Direct AI Answer)
-            title_match = re.match(r'([^\n]+)', block.strip())
-            title = title_match.group(1).strip() if title_match else "Verified Source"
-            url_match = re.search(r'\*\*URL:\*\* (https?://[^\s]+)', block)
-            snippet_match = re.search(r'\*\*Content:\*\*(.*?)(?=\n###|\Z)', block, re.DOTALL)
-            url = url_match.group(1).strip() if url_match else ""
-            snippet = snippet_match.group(1).strip() if snippet_match else ""
-
-            if not url or not url.startswith("http"):
-                continue
-            if url in seen_urls or url in EXCLUDED_SEARCH_URLS:
-                continue
-            domain = re.sub(r'https?://', '', url.split('#')[0]).split('/')[0].replace('www.', '')
-            if domain in blocked_domains:
+    # Run Tavily searches in separate thread to avoid blocking FastAPI event loop
+    async def run_tavily_searches():
+        for query in queries:
+            try:
+                # Use plain Python helper to avoid CrewAI Tool wrapper issues
+                search_text = execute_tavily_search(query)
+            except Exception as exc:
+                logger.warning(f"[TOKEN-SAVER] Tavily search failed for query '{query}': {exc}")
                 continue
 
-            seen_urls.add(url)
-            candidates.append({
-                "url": url,
-                "title": title,
-                "snippet": snippet,
-                "query": query,
-                "domain": domain,
-            })
+            # Parse the formatted results to extract URL/title/snippet per result block
+            blocks = re.split(r'\n### Result \d+:\s*', search_text)
+            for block in blocks[1:]:  # skip pre-first-result text (e.g. Direct AI Answer)
+                title_match = re.match(r'([^\n]+)', block.strip())
+                title = title_match.group(1).strip() if title_match else "Verified Source"
+                url_match = re.search(r'\*\*URL:\*\* (https?://[^\s]+)', block)
+                snippet_match = re.search(r'\*\*Content:\*\*(.*?)(?=\n###|\Z)', block, re.DOTALL)
+                url = url_match.group(1).strip() if url_match else ""
+                snippet = snippet_match.group(1).strip() if snippet_match else ""
+
+                if not url or not url.startswith("http"):
+                    continue
+                if url in seen_urls or url in EXCLUDED_SEARCH_URLS:
+                    continue
+                domain = re.sub(r'https?://', '', url.split('#')[0]).split('/')[0].replace('www.', '')
+                if domain in blocked_domains:
+                    continue
+
+                seen_urls.add(url)
+                candidates.append({
+                    "url": url,
+                    "title": title,
+                    "snippet": snippet,
+                    "query": query,
+                    "domain": domain,
+                })
 
         # Also register into VERIFIED_SEARCH_SOURCES so whitelist parsing downstream works
         for c in candidates:
@@ -344,6 +347,9 @@ async def _run_research_phase_token_saver(topic: str) -> str:
                     "snippet": c["snippet"][:250],
                 }
                 VERIFIED_SEARCH_URLS.add(c["url"])
+
+    # Run Tavily search loop in separate thread
+    await asyncio.to_thread(run_tavily_searches)
 
     # ── Step C: Rank & filter ────────────────────────────────────────────────────────
     authority_boosted = {".gov", ".edu", ".ac.in"}
