@@ -89,7 +89,15 @@ if st.session_state.get("session_id") is None:
             st.warning("Please enter a topic.")
 else:
     session_id = st.session_state.session_id
-    data = requests.get(f"{BACKEND_URL}/sessions/{session_id}", timeout=10).json()
+    try:
+        resp = requests.get(f"{BACKEND_URL}/sessions/{session_id}", timeout=10)
+        if resp.status_code != 200:
+            st.error(f"⚠️ Backend returned HTTP {resp.status_code} for session {session_id}.\n\n{resp.text[:500]}")
+            st.stop()
+        data = resp.json()
+    except requests.exceptions.RequestException as e:
+        st.error(f"⚠️ Could not reach backend at {BACKEND_URL}:\n\n{e}")
+        st.stop()
     status = data['status']
 
     st.header(f"Investigation: {data['topic']}")
@@ -155,6 +163,28 @@ else:
     log_file = "output/crew_execution.log"
 
     if status == "completed":
+        # Integrity dashboard (2B): deterministic metrics computed by the backend from final_report
+        metrics = data.get("integrity_metrics") or {}
+        if metrics:
+            grounding_label = "✅ PASS" if metrics.get("grounding_status") == "PASS" else "⚠️ CHECK"
+            m1, m2, m3, m4 = st.columns(4)
+            with m1:
+                st.metric("Grounding Check", grounding_label)
+            with m2:
+                pct = metrics.get("citation_coverage_pct", 0)
+                pct_str = f"{pct:g}%" if isinstance(pct, float) else f"{pct}%"
+                st.metric(
+                    "Citation Coverage",
+                    f"{metrics.get('sections_cited', 0)}/{metrics.get('total_sections', 0)} ({pct_str})",
+                )
+            with m3:
+                st.metric(
+                    "Verified Sources",
+                    f"{metrics.get('verified_sources_count', 0)}/{metrics.get('total_approved_sources', 0)} URLs",
+                )
+            with m4:
+                st.metric("Body Word Count", f"{metrics.get('body_word_count', 0)} words")
+            st.write("---")
         with st.expander("📝 Execution Logs", expanded=False):
             if os.path.exists(log_file):
                 with open(log_file, "r", encoding="utf-8", errors="replace") as f:

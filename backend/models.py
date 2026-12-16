@@ -1,5 +1,5 @@
-from pydantic import BaseModel
-from typing import Optional, List
+from pydantic import BaseModel, ConfigDict
+from typing import Optional, List, Dict, Any
 from datetime import datetime
 
 class SessionCreate(BaseModel):
@@ -19,6 +19,8 @@ class SourceApprove(BaseModel):
     special_instructions: Optional[str] = None
 
 class SessionStatus(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     topic: str
     status: str
@@ -26,3 +28,4 @@ class SessionStatus(BaseModel):
     completed_at: Optional[datetime] = None
     special_instructions: Optional[str] = None
     final_report: Optional[str] = None
+    integrity_metrics: Optional[Dict[str, Any]] = None
