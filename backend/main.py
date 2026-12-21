@@ -35,19 +35,19 @@ TOKEN_SAVER_MODE = os.getenv("TOKEN_SAVER_MODE", "true").lower() == "true"
 
 app = FastAPI()
 shared_llm = get_configured_llm()
-# Planner LLM (token-saver mode): a separate instance capped at max_tokens=200 so
-# the shared `shared_llm` (used by Writer) keeps its full 4096-token budget.
+# Planner LLM (token-saver mode): a separate instance capped at max_tokens=600 so
+# reasoning models like gpt-oss-20b have sufficient token budget to output the JSON queries.
 planner_llm = LLM(
     model=shared_llm.model,
     api_key=getattr(shared_llm, "api_key", None),
     base_url=getattr(shared_llm, "base_url", None),
     provider=getattr(shared_llm, "provider", "groq"),
     temperature=0.3,
-    max_tokens=200,
+    max_tokens=600,
 )
 
 def _run_planner(topic: str) -> str:
-    """Step A: 1 short Groq call (max_tokens=200) returning 3 search queries."""
+    """Step A: 1 short Groq call (max_tokens=600) returning 3 search queries."""
     prompt = (
         f"Generate exactly 3 concise, high-quality web search queries for the research topic: '{topic}'.\n"
         "Return ONLY a JSON array of 3 strings, e.g. [\"query one\", \"query two\", \"query three\"]. "
@@ -296,14 +296,14 @@ async def _run_research_phase_token_saver(topic: str) -> str:
     queries = _parse_planner_queries(raw_planner, topic)
     logger.info(f"[TOKEN-SAVER] Planner returned {len(queries)} queries for '{topic}': {queries}")
 
-    # ── Step B & C: Deterministic search + ranking + filtering ───────────────────────
+    # ── Step B & C: Deterministic search + ranking + filtering ──────
     # Collect candidate (url, title, snippet, query) tuples across all queries
     candidates = []  # list of dicts: url, title, snippet, query
     seen_urls = set()
     blocked_domains = set(DEFAULT_BLOCKED_DOMAINS) | set(EXCLUDED_SEARCH_DOMAINS)
 
-    # Run Tavily searches in separate thread to avoid blocking FastAPI event loop
-    async def run_tavily_searches():
+    # Helper function to execute synchronously in a thread
+    def run_tavily_searches_sync():
         for query in queries:
             try:
                 # Use plain Python helper to avoid CrewAI Tool wrapper issues
@@ -349,7 +349,7 @@ async def _run_research_phase_token_saver(topic: str) -> str:
                 VERIFIED_SEARCH_URLS.add(c["url"])
 
     # Run Tavily search loop in separate thread
-    await asyncio.to_thread(run_tavily_searches)
+    await asyncio.to_thread(run_tavily_searches_sync)
 
     # ── Step C: Rank & filter ────────────────────────────────────────────────────────
     authority_boosted = {".gov", ".edu", ".ac.in"}
