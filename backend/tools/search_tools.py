@@ -135,13 +135,13 @@ def execute_tavily_search(query: str) -> str:
             _domain = _re.sub(r'https?://', '', _base_domain).split('/')[0].replace('www.', '')
             if source_url.startswith("http") and source_url not in EXCLUDED_SEARCH_URLS and _domain not in EXCLUDED_SEARCH_DOMAINS:
                 VERIFIED_SEARCH_URLS.add(source_url)
-                # Store compact snippet (~250 chars) for Writer grounding
-                compact_snippet = snippet[:250].strip()
+                # Store compact snippet (~600 chars) for Writer grounding
+                compact_snippet = snippet[:600].strip()
                 VERIFIED_SEARCH_SOURCES[source_url] = {"title": title, "snippet": compact_snippet}
             # Extractive pre-filter: keep only high-signal factual sentences (cuts Groq token usage)
-            filtered_snippet = extract_key_sentences(snippet, query, max_chars=450)
-            # Truncate each content snippet to ~500 chars to stay under Groq TPM limits
-            content = (filtered_snippet[:500] + "...") if len(filtered_snippet) > 500 else filtered_snippet
+            filtered_snippet = extract_key_sentences(snippet, query, max_chars=600)
+            # Truncate each content snippet to ~600 chars to stay under Groq TPM limits while giving rich context
+            content = (filtered_snippet[:600] + "...") if len(filtered_snippet) > 600 else filtered_snippet
             formatted_results.append(
                 f"### Result {i}: {title}\n- **URL:** {source_url}\n- **Content:** {content}\n"
             )

@@ -384,7 +384,7 @@ async def _run_research_phase_token_saver(topic: str) -> str:
             if c["url"] not in VERIFIED_SEARCH_SOURCES:
                 VERIFIED_SEARCH_SOURCES[c["url"]] = {
                     "title": c["title"],
-                    "snippet": c["snippet"][:250],
+                    "snippet": c["snippet"][:600],
                 }
                 VERIFIED_SEARCH_URLS.add(c["url"])
 
@@ -426,14 +426,14 @@ async def _run_research_phase_token_saver(topic: str) -> str:
     lines = []
     for i, c in enumerate(top_sources, 1):
         # Run extractive pre-filter on each snippet (0 LLM tokens)
-        filtered = extract_key_sentences(c["snippet"], c["query"], max_chars=400)
-        snippet = filtered if filtered else c["snippet"][:400]
+        filtered = extract_key_sentences(c["snippet"], c["query"], max_chars=600)
+        snippet = filtered if filtered else c["snippet"][:600]
         # Clean up bare/short site-name titles (e.g. "Medium", "Home")
         title = _clean_title(c["title"], c["url"])
         # Update registry with compressed snippet
         VERIFIED_SEARCH_SOURCES[c["url"]] = {
             "title": title,
-            "snippet": snippet[:250],
+            "snippet": snippet[:600],
         }
         VERIFIED_SEARCH_URLS.add(c["url"])
         lines.append(
@@ -545,7 +545,7 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
                     citable_sources.append(s)
 
             sources_str = "\n".join([
-                f"[{s['citation_num']}] **{s['title']}**\n    URL: {s['url']}\n    Snippet: {s.get('snippet', '')[:300]}"
+                f"[{s['citation_num']}] **{s['title']}**\n    URL: {s['url']}\n    Snippet: {s.get('snippet', '')[:600]}"
                 for s in citable_sources
             ]) or "No citable sources with real URLs were approved."
 
