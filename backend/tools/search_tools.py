@@ -17,7 +17,9 @@ logger = logging.getLogger(__name__)
 # Default low-authority domain blocklist to keep reports strictly professional
 DEFAULT_BLOCKED_DOMAINS = {
     "instagram.com", "facebook.com", "tiktok.com", "pinterest.com",
-    "quora.com", "x.com", "twitter.com", "reddit.com", "youtube.com"
+    "quora.com", "x.com", "twitter.com", "reddit.com", "youtube.com",
+    "medium.com", "blogspot.com", "wordpress.com", "swiftorial.com",
+    "geeksforgeeks.org", "tutorialspoint.com"
 }
 
 def extract_key_sentences(text: str, query: str, max_chars: int = 450) -> str:

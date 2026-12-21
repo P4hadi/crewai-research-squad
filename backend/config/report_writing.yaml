@@ -1,50 +1,39 @@
 report_writing_task:
   description: >
-    Synthesize a definitive, 1,000+ word master-level technical literature review on '{topic}'.
+    Synthesize a definitive, master-level technical literature review on '{topic}'.
+    MINIMUM 1,000 words of substantive prose (target 1,100–1,500 words).
     CURRENT YEAR: 2026.
 
-    APPROVED SOURCES (your ONLY ground truth - base every claim on these):
+    APPROVED SOURCES (your ONLY ground truth — base every claim on these):
     {approved_sources}
 
     SPECIAL USER INSTRUCTIONS (Must be integrated into the synthesis):
     {special_instructions}
 
     WRITING WORKFLOW (CRITICAL):
-    1. EXHAUSTIVE DRAFTING: This is a high-altitude project. You MUST exceed 900 words of substantive prose (target 900-1,200 words).
-       Do not summarize; DIVE DEEP. For each section, write at least 2 to 3 expansive, analytical paragraphs.
-       If the provided sources are short, synthesize deep technical implications, broader societal context,
-       and logical future projections based on the evidence. Expand on "how" and "why" rather than just "what".
-    2. REQUIRED STRUCTURE (Follow strictly):
+    1. EXHAUSTIVE DRAFTING: This is a high-altitude project. You MUST write at least 1,000 words.
+       DIVE DEEP. Write detailed, analytical paragraphs.
+    2. REQUIRED STRUCTURE & TARGETS (Follow strictly):
        # {topic}
-       ## Abstract (Dense technical summary, ~100-150 words)
-       ## Key Technical Trends & Empirical Findings (~250-300 words, min 2-3 paragraphs)
-       ## Deep Architecture Analysis & Comparative Overview (~250-300 words, min 2-3 paragraphs + Table)
-          TABLE RULE: Choose table columns ONLY from data actually present in the approved source snippets above.
-          Prefer columns like "Category / Sector | Key Evidence / Trend | Supporting Source" that can be fully populated.
-          NEVER create a generic column (e.g. "Adoption Rate") that ends up 100% "Not specified in sources".
-          Use "Not specified in sources" ONLY as a fallback for an individual missing cell, never for an entire column.
-       ## Implementation Challenges & Practical Solutions (~150-200 words, min 2 paragraphs)
-       ## Strategic Conclusion & Future Outlook (~150 words, min 2 paragraphs)
+       ## Abstract (120–160 words, MUST include 1–2 inline citations [n])
+       ## Key Technical Trends & Empirical Findings (320–400 words, 3 substantial paragraphs, include [n] citations)
+       ## Deep Architecture Analysis & Comparative Overview (300–380 words, 2–3 paragraphs + Table, include [n] citations)
+          TABLE RULE: Populate table cells ONLY with data present in the approved source snippets.
+          Forbid generic filler. Where a cell has no supporting data, write "Not specified in sources".
+       ## Implementation Challenges & Practical Solutions (220–300 words, 3 paragraphs, every paragraph MUST anchor its challenges/recommendations to at least one [n] citation)
+       ## Strategic Conclusion & Future Outlook (160–220 words, 2 paragraphs, include [n] citations)
        ## References (STOP the body before this heading. Python will append it.)
-    3. STRICT GROUNDING: Every technical claim must cite an approved source using ONLY the number in brackets, e.g., [1].
-       FORBIDDEN: Do NOT include website titles, author names, publication titles, or URLs inside the body paragraphs.
+    3. STRICT GROUNDING: Every claim must cite an approved source.
+       FORBIDDEN: Do NOT write "While the sources do not enumerate [architectures]..." and then invent them anyway.
+       IF sources lack a detail, explicitly write "Not specified in sources" rather than extrapolating or inventing.
+       FORBIDDEN: Do NOT include website titles, author names, or URLs inside the body paragraphs.
        USE ONLY THE NUMBER: [1], [2], etc.
-       MANDATORY: Cite sources in ALL body sections including Abstract, Key Technical Trends, Deep Architecture Analysis,
-       Implementation Challenges, and Strategic Conclusion. No section may be citation-free if it makes factual claims.
-       CRITICAL - Implementation Challenges & Practical Solutions: EVERY paragraph in this section MUST anchor its
-       challenges or recommendations to at least one approved source [n]. For example, tie reskilling or hiring challenges
-       to the specific findings in [2] (early-career decline) or [5] (junior hiring reduction), and tie data-quality or
-       integration challenges to relevant evidence in the approved sources. A paragraph with zero citations in this section
-       is a critical failure — rewrite it to include at least one [n] citation before outputting.
-    4. NO INVENTIONS: Never invent metrics, percentages, timelines (e.g. '6-12 months'), or figures
-       not explicitly stated in the approved sources above. Use "Not specified in sources" for missing table data.
-       CRITICAL: If a table cell contains a numeric claim (e.g., ">300% increase"), the source snippet MUST contain that exact number.
-       Do NOT write "Specific values not provided" in a row that already asserts a quantitative trend.
+    4. NO INVENTIONS: Never invent metrics, percentages, timelines, or figures not explicitly stated in the approved sources.
     5. NO META-LEAKS: No "Source Verification", "Technical Excerpts", "API Response", or "According to sources" filler. Write pure academic text.
-    6. ATX HEADINGS ONLY: Use '#' for Title, '##' for sections. No Setext '==='/'---' underlines and no '**Bold Title**' pseudo-headings.
-    7. Output ONLY raw markdown, and STOP the body before the References heading (Python appends a deterministic ## References section).
+    6. ATX HEADINGS ONLY: Use '##' for section titles. No underlines.
+    7. STOP the body before the References heading.
   expected_output: >
-    A publication-ready, 900-1,200 word academic markdown document about '{topic}'
+    A publication-ready, 1,100–1,500 word academic markdown document about '{topic}'
     written with 2026 temporal accuracy, featuring deep technical synthesis,
     at least one comparative table, numbered [1]/[2] citations grounded in {approved_sources},
     incorporating any special user instructions provided,
