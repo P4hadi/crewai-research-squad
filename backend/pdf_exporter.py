@@ -27,14 +27,16 @@ class AcademicReportPDF(FPDF):
 
 
 def sanitize_text(text: str) -> str:
-    """Normalize common Unicode punctuation to Latin-1 safe equivalents for fpdf2."""
+    """Normalize common Unicode punctuation and math symbols to Latin-1 safe equivalents for fpdf2."""
     if not text:
         return ""
     replacements = {
+        '≤': '<=', '≥': '>=', '±': '+/-',
+        ' ': ' ', ' ': ' ',
         '₹': 'Rs. ', '€': 'EUR ',
         '‐': '-', '‑': '-', '‒': '-', '–': '-', '—': '-', '―': '-',
         '‘': "'", '’': "'", '“': '"', '”': '"', '•': '*', '…': '...',
-        ' ': ' ', ' ': ' ', 'µ': 'u', '₂': '2', '₃': '3'
+        ' ': ' ', 'µ': 'u', '₂': '2', '₃': '3'
     }
     for k, v in replacements.items():
         text = text.replace(k, v)
