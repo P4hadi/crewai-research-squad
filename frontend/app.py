@@ -44,10 +44,6 @@ st.markdown("""
         transform: translateY(-1px);
         box-shadow: 0 4px 12px rgba(99, 102, 241, 0.3);
     }
-    .report-body {
-        line-height: 1.7;
-        font-size: 1.05rem;
-    }
     .stSidebar button { width: 100%; }
 </style>
 """, unsafe_allow_html=True)
@@ -210,13 +206,16 @@ else:
             # Render from the API final_report (source of truth), not a local file path.
             report_content = data.get("final_report") or ""
             if report_content.strip():
-                st.markdown(f'<div class="report-body">{report_content}</div>', unsafe_allow_html=True)
+                # Strip leading H1 title line (since UI already shows st.header above)
+                clean_report = re.sub(r'^\s*#\s+[^\n]+\n*', '', report_content)
+                st.markdown(clean_report)
             else:
                 # Legacy fallback: still try the local file if the DB has nothing.
                 if os.path.exists(output_path):
                     with open(output_path, "r", encoding="utf-8", errors="replace") as f:
                         streamed_content = f.read()
-                    st.markdown(f'<div class="report-body">{streamed_content}</div>', unsafe_allow_html=True)
+                    clean_streamed = re.sub(r'^\s*#\s+[^\n]+\n*', '', streamed_content)
+                    st.markdown(clean_streamed)
                 else:
                     st.error("⚠️ Report content is missing. Please reload or re-run the investigation.")
     else:

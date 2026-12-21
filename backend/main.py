@@ -136,6 +136,42 @@ def _doi_to_url(block: str) -> str:
         return f"https://doi.org/{doi}"
     return ""
 
+def _clean_title(title: str, url: str) -> str:
+    """Return a clean readable title for a source, avoiding bare site names like 'Medium' or 'Home'.
+
+    If the scraped title is empty, a bare site name, or too short, derive a readable
+    title from the URL slug/path so References never print e.g. '5. Medium'.
+    """
+    title = (title or "").strip()
+    # Bare site-name titles that we want to replace
+    generic_titles = {
+        "medium", "home", "index", "about", "blog", "homepage", "site",
+        "login", "sign in", "register", "search", "documentation", "tutorial",
+        "overview", "welcome", "new", "article", "articles",
+    }
+    if title and title.lower() in generic_titles:
+        title = ""
+    if title and len(title) < 12:
+        title = ""
+
+    if title:
+        return title
+
+    # Derive from URL: take path segments, slugify, capitalize
+    path = url.split('?')[0].split('#')[0]
+    segments = [s for s in path.split('/') if s]
+    if not segments:
+        return "Verified Source"
+    # Use the last meaningful segment(s), or the domain
+    slug = segments[-1]
+    # Slugify: replace -/_ with spaces, strip numeric suffix, title-case
+    words = re.split(r'[-_]+', slug)
+    words = [w for w in words if w and not re.fullmatch(r'\d+', w)]
+    if not words:
+        return "Verified Source"
+    readable = " ".join(w.capitalize() for w in words[:6])
+    return readable if readable.strip() else "Verified Source"
+
 
 def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: set | None = None) -> list[Source]:
     excluded_urls = excluded_urls or set()
@@ -188,6 +224,8 @@ def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: se
         if not title or title == "Verified Source":
             domain = base
             title = domain.capitalize()
+        # Clean up bare/short site-name titles (e.g. "Medium", "Home")
+        title = _clean_title(title, url)
 
         snippet = block[:1000]
         sources.append(Source(
@@ -211,6 +249,8 @@ def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: se
                 v_title = v_meta.get("title", v_base.capitalize())
             else:
                 v_title = v_meta if v_meta else v_base.capitalize()
+            # Clean up bare/short site-name titles (e.g. "Medium", "Home")
+            v_title = _clean_title(v_title, v_url)
             sources.append(Source(
                 session_id=session_id,
                 title=v_title,
@@ -352,17 +392,20 @@ async def _run_research_phase_token_saver(topic: str) -> str:
     await asyncio.to_thread(run_tavily_searches_sync)
 
     # ── Step C: Rank & filter ────────────────────────────────────────────────────────
-    authority_boosted = {".gov", ".edu", ".ac.in"}
-    authority_domains = {"worldbank.org", "ieee.org", "nature.com", "imd.gov.in", "arxiv.org"}
+    authority_boosted = {".gov", ".edu", ".ac.in", ".europa.eu"}
+    authority_domains = {
+        "worldbank.org", "ieee.org", "nature.com", "imd.gov.in", "arxiv.org",
+        "oecd.org", "unesco.org", "brookings.edu", "mckinsey.com", "weforum.org"
+    }
 
     def score_candidate(c):
         score = 0
         domain = c["domain"]
         # Domain authority boosts
         if any(domain.endswith(d) for d in authority_boosted):
-            score += 10
+            score += 12
         if any(d in domain for d in authority_domains):
-            score += 8
+            score += 10
         # Query keyword overlap
         query_words = {w.lower() for w in re.findall(r'\w+', c["query"]) if len(w) > 2}
         text = (c["title"] + " " + c["snippet"]).lower()
@@ -385,14 +428,16 @@ async def _run_research_phase_token_saver(topic: str) -> str:
         # Run extractive pre-filter on each snippet (0 LLM tokens)
         filtered = extract_key_sentences(c["snippet"], c["query"], max_chars=400)
         snippet = filtered if filtered else c["snippet"][:400]
+        # Clean up bare/short site-name titles (e.g. "Medium", "Home")
+        title = _clean_title(c["title"], c["url"])
         # Update registry with compressed snippet
         VERIFIED_SEARCH_SOURCES[c["url"]] = {
-            "title": c["title"],
+            "title": title,
             "snippet": snippet[:250],
         }
         VERIFIED_SEARCH_URLS.add(c["url"])
         lines.append(
-            f"### Source {i}: {c['title']}\n"
+            f"### Source {i}: {title}\n"
             f"- **URL:** {c['url']}\n"
             f"- **Content:** {snippet}\n"
         )
