@@ -84,13 +84,13 @@ def compute_integrity_metrics(final_report: str | None, approved_sources: list) 
     body = re.split(r'\n#{2,3}\s*References', report, flags=re.IGNORECASE)[0]
     body_word_count = len(re.sub(r'https?://\S+', '', body).split())
 
-    # Body sections are ATX '## ' headings (excluding References)
-    section_chunks = re.split(r'\n(?=##\s+)', body)
+    # Body sections are ATX '## ' or '### ' headings (excluding References)
+    section_chunks = re.split(r'\n(?=#{2,3}\s+)', body)
     total_sections = 0
     sections_cited = 0
     for chunk in section_chunks:
         stripped = chunk.lstrip()
-        if not stripped.startswith('##'):
+        if not stripped.startswith(('## ', '### ')):
             continue  # preamble before the first heading is not a section
         heading = stripped.splitlines()[0] if stripped.splitlines() else ''
         if re.match(r'#{2,3}\s*References\b', heading, flags=re.IGNORECASE):
@@ -384,7 +384,7 @@ async def _run_research_phase_token_saver(topic: str) -> str:
             if c["url"] not in VERIFIED_SEARCH_SOURCES:
                 VERIFIED_SEARCH_SOURCES[c["url"]] = {
                     "title": c["title"],
-                    "snippet": c["snippet"][:600],
+                    "snippet": c["snippet"][:750],
                 }
                 VERIFIED_SEARCH_URLS.add(c["url"])
 

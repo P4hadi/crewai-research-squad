@@ -22,7 +22,7 @@ DEFAULT_BLOCKED_DOMAINS = {
     "geeksforgeeks.org", "tutorialspoint.com"
 }
 
-def extract_key_sentences(text: str, query: str, max_chars: int = 450) -> str:
+def extract_key_sentences(text: str, query: str, max_chars: int = 750) -> str:
     """Zero-dependency extractive pre-filter to cut Groq token usage.
 
     Splits text into sentences, scores each by query keyword overlap + presence of
