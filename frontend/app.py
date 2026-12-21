@@ -56,6 +56,14 @@ BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000")
 
 # Sidebar for session history
 st.sidebar.title("📚 Research History")
+
+# Move "New Investigation" to the TOP
+if st.sidebar.button("➕ New Investigation", use_container_width=True):
+    st.session_state.session_id = None
+    st.rerun()
+
+st.sidebar.divider()
+
 sessions = []
 try:
     sessions = requests.get(f"{BACKEND_URL}/sessions", timeout=10).json()
@@ -67,10 +75,6 @@ for s in sessions:
     if st.sidebar.button(f"{status_emoji} {s['topic'][:20]}...", key=f"h_{s['id']}", use_container_width=True):
         st.session_state.session_id = s['id']
         st.rerun()
-
-if st.sidebar.button("➕ New Investigation", use_container_width=True):
-    st.session_state.session_id = None
-    st.rerun()
 
 # Logic
 if st.session_state.get("session_id") is None:
