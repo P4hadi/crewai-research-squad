@@ -1,4 +1,4 @@
-crewai>=0.86.0
+crewai[google-genai,litellm]>=0.86.0
 crewai-tools>=0.17.0
 duckduckgo-search>=6.2.0
 python-dotenv>=1.0.1

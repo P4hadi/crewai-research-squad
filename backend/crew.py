@@ -11,15 +11,13 @@ from backend.tasks.crew_tasks import ResearchCrewTasks
 class HierarchicalResearchCrew:
     """Coordinates the 5-agent pipeline in two phases for HITL."""
 
-    def __init__(self, base_dir: Path, llm: Any = None) -> None:
+    def __init__(self, base_dir: Path) -> None:
         self.base_dir = base_dir
         self.config_dir = base_dir / "backend" / "config"
         self.output_dir = base_dir / "output"
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
         self.agents_factory = ResearchCrewAgents(self.config_dir)
-        if llm:
-            self.agents_factory.llm = llm
         self.tasks_factory = ResearchCrewTasks(self.config_dir)
 
     def run_research_phase(self, topic: str) -> Any:
