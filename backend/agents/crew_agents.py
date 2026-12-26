@@ -14,6 +14,10 @@ from backend.tools.search_tools import free_web_search, scrape_tool
 logger = logging.getLogger(__name__)
 
 
+DEFAULT_PLANNER = "groq/openai/gpt-oss-20b"
+DEFAULT_WRITER = "gemini/gemini-3.8-flash"
+
+
 def _model_name(provider: str, model: str) -> str:
     name = model.strip().removeprefix(provider + "/")
     if name.startswith(("groq/", "gemini/")):
@@ -21,41 +25,52 @@ def _model_name(provider: str, model: str) -> str:
     return f"{provider}/{name}"
 
 
-def writer_model() -> str:
-    model = os.getenv("WRITER_MODEL") or os.getenv("GROQ_MODEL") or "openai/gpt-oss-20b"
-    return _model_name("groq", model)
+def _planner_model() -> str:
+    return _model_name("groq", os.getenv("PLANNER_MODEL") or DEFAULT_PLANNER)
+
+
+def _writer_model() -> str:
+    return _model_name("gemini", os.getenv("WRITER_MODEL") or DEFAULT_WRITER)
 
 
 def research_model() -> str:
-    if not os.getenv("GEMINI_API_KEY", "").strip():
-        return writer_model()
-    return _model_name("gemini", os.getenv("PLANNER_MODEL") or "gemini-3.5-flash-lite")
+    return _planner_model() if os.getenv("GROQ_API_KEY", "").strip() else _writer_model()
+
+
+def writer_model() -> str:
+    return _writer_model() if os.getenv("GEMINI_API_KEY", "").strip() else _planner_model()
 
 
 def log_provider_split() -> None:
+    if not os.getenv("GROQ_API_KEY", "").strip():
+        logger.warning("GROQ_API_KEY missing. Phase 1 will use Gemini.")
     if not os.getenv("GEMINI_API_KEY", "").strip():
-        logger.warning("GEMINI_API_KEY missing. Falling back to Groq for Phase 1.")
-    logger.info("Phase 1 (Plan/Research): %s | Phase 2 (Write/Cite): %s",
-                research_model(), writer_model())
+        logger.warning("GEMINI_API_KEY missing. Phase 2 will use Groq.")
+    logger.info(
+        "Phase 1 (Plan/Research): %s | Phase 2 (Write/Cite): %s",
+        research_model(), writer_model(),
+    )
+
+
+def _phase_llm(model: str, max_tokens: int) -> LLM:
+    provider = model.split("/", 1)[0]
+    key = os.getenv(f"{provider.upper()}_API_KEY", "").strip()
+    if not key:
+        raise ValueError(f"Missing API key for {provider}")
+    if provider == "groq":
+        return LLM(model=model, api_key=key, max_tokens=max_tokens, temperature=0.3)
+    # Gemini 3+ chooses its own reasoning-aware temperature.
+    return LLM(model=model, api_key=key, max_tokens=max_tokens)
 
 
 @lru_cache(maxsize=1)
 def get_writer_llm() -> LLM:
-    return LLM(model=writer_model(), api_key=os.getenv("GROQ_API_KEY"),
-               temperature=0.3, max_tokens=4096, num_retries=3)
+    return _phase_llm(writer_model(), max_tokens=4096)
 
 
 @lru_cache(maxsize=2)
 def get_research_llm(*, planning: bool = False) -> LLM:
-    model = research_model()
-    if model.startswith("groq/"):
-        if not planning:
-            return get_writer_llm()
-        return LLM(model=model, api_key=os.getenv("GROQ_API_KEY"),
-                   temperature=0.3, max_tokens=600)
-    # Gemini 3+ uses the provider's reasoning-aware temperature defaults.
-    return LLM(model=model, api_key=os.environ["GEMINI_API_KEY"],
-               max_tokens=600 if planning else 4096)
+    return _phase_llm(research_model(), max_tokens=600 if planning else 4096)
 
 
 def load_yaml_config(file_path: Path) -> Dict[str, Any]:

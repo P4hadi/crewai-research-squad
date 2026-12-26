@@ -1,5 +1,6 @@
 """Task definitions and inter-task context chaining."""
 
+import re
 from pathlib import Path
 from typing import Any, Dict
 import yaml
@@ -9,6 +10,54 @@ from crewai import Agent, Task
 def load_yaml_config(file_path: Path) -> Dict[str, Any]:
     with open(file_path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
+
+
+def prose_word_count(text: str) -> int:
+    """Count prose separately from Markdown structure and numeric citations."""
+    body = re.split(r"(?im)^#{2,3}\s+References\b", text, maxsplit=1)[0]
+    prose = "\n".join(line for line in body.splitlines() if not line.lstrip().startswith(("#", "|")))
+    prose = re.sub(r"https?://\S+|\[\d+\]", "", prose)
+    return len(re.findall(r"\b\w+(?:[.’'-]\w+)*\b", prose))
+
+
+REPORT_SECTIONS = (
+    "Abstract",
+    "Key Technical Trends & Empirical Findings",
+    "Deep Architecture Analysis & Comparative Overview",
+    "Implementation Challenges & Practical Solutions",
+    "Strategic Conclusion & Future Outlook",
+)
+
+
+def report_guardrail(output) -> tuple[bool, Any]:
+    """Ask the writer to correct unsupported formatting before saving its draft."""
+    text = output.raw.strip()
+    sections = re.split(r"(?m)^## +(.+?)\s*$", text)
+    headings = sections[1::2]
+    issues = []
+    count = prose_word_count(text)
+    if not 1200 <= count <= 1500:
+        issues.append(f"Found {count} prose words. Aim for 1,380 excluding headings, table and citations.")
+    if tuple(headings) != REPORT_SECTIONS or not text.startswith("# "):
+        issues.append("Use the five requested ## headings and stop before References.")
+    citation = re.compile(r"\[[1-9]\d*\]")
+    for heading, section in zip(headings, sections[2::2]):
+        if heading == REPORT_SECTIONS[2]:
+            rows = [line.strip().strip("|").split("|") for line in section.splitlines()
+                    if line.strip().startswith("|")]
+            if len(rows) < 4 or rows[0][-1].strip().lower() != "source":
+                issues.append("Include a comparison table with a final Source column and two or more data rows.")
+            elif any(not citation.search(row[-1]) for row in rows[2:]):
+                issues.append("Cite the Source cell of each comparison row.")
+            section = section.rsplit("|", 1)[-1]
+        paragraphs = [p for p in re.split(r"\n\s*\n", section.strip()) if p.strip()]
+        if heading == REPORT_SECTIONS[2] and len(paragraphs) not in (2, 3):
+            issues.append("Write two or three analytical paragraphs below the comparison table.")
+        if not paragraphs or any(not citation.search(p) for p in paragraphs):
+            issues.append(f"Add approved numeric citations to every prose paragraph in {heading}.")
+    if issues:
+        return False, "Revise the whole paper. " + " ".join(issues)
+    return True, text
 
 
 class ResearchCrewTasks:
@@ -73,5 +122,7 @@ class ResearchCrewTasks:
             description=self.report_config["report_writing_task"]["description"],
             expected_output=self.report_config["report_writing_task"]["expected_output"],
             agent=agent,
+            guardrail=report_guardrail,
+            guardrail_max_retries=2,
             output_file=output_file_path,
         )

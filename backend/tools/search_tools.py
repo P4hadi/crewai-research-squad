@@ -2,6 +2,9 @@
 
 import os
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
+from threading import Event
 from typing import Dict
 from urllib.parse import urlsplit
 from crewai.tools import tool
@@ -23,8 +26,11 @@ DEFAULT_BLOCKED_DOMAINS = {
     "geeksforgeeks.org", "tutorialspoint.com"
 }
 
-def extract_key_sentences(text: str, query: str, max_chars: int = 750) -> str:
-    """Zero-dependency extractive pre-filter to cut Groq token usage.
+WRITER_SNIPPET_CHARS = 1000
+
+
+def extract_key_sentences(text: str, query: str, max_chars: int = WRITER_SNIPPET_CHARS) -> str:
+    """Select high-signal sentences within the writer input budget.
 
     Splits text into sentences, scores each by query keyword overlap + presence of
     quantitative/factual markers (digits, %, Rs, ₹, $, years 20xx), and keeps only
@@ -140,7 +146,7 @@ def search_tavily_results(query: str) -> list[dict[str, str]]:
         if any(domain == d or domain.endswith("." + d) for d in excluded_domains):
             continue
         title = str(item.get("title") or "Verified Source").strip()
-        snippet = extract_key_sentences(str(item.get("content") or ""), query, max_chars=750)
+        snippet = extract_key_sentences(str(item.get("content") or ""), query, max_chars=WRITER_SNIPPET_CHARS)
         VERIFIED_SEARCH_URLS.add(source_url)
         VERIFIED_SEARCH_SOURCES[source_url] = {"title": title, "snippet": snippet}
         results.append({
@@ -172,12 +178,26 @@ def tavily_search(query: str) -> str:
 
 
 APIFY_TIMEOUT_SECONDS = 25
+# asyncio.to_thread copies the context. The shared event carries a 402 back
+# to this investigation only, including calls made by the CrewAI reader.
+_apify_blocked: ContextVar[Event | None] = ContextVar("apify_blocked", default=None)
+
+
+@contextmanager
+def apify_session():
+    blocked = Event()
+    token = _apify_blocked.set(blocked)
+    try:
+        yield blocked
+    finally:
+        _apify_blocked.reset(token)
 
 
 def _apify_scrape(url: str) -> str:
     """Run one bounded crawl and read its dataset in the same HTTP request."""
     token = os.getenv("APIFY_API_TOKEN", "").strip()
-    if not token or url not in VERIFIED_SEARCH_URLS:
+    blocked = _apify_blocked.get()
+    if not token or url not in VERIFIED_SEARCH_URLS or (blocked and blocked.is_set()):
         return ""
 
     try:
@@ -193,6 +213,11 @@ def _apify_scrape(url: str) -> str:
             },
             timeout=APIFY_TIMEOUT_SECONDS,
         )
+        if response.status_code == 402:
+            if blocked is not None:
+                blocked.set()
+            logger.warning("Apify HTTP 402 (quota or payment required). Skipping remaining crawls for this session and keeping Tavily snippets.")
+            return ""
         response.raise_for_status()
         items = response.json()
         if not isinstance(items, list) or not items:
@@ -211,8 +236,8 @@ def enrich_snippet(url: str, query: str, original: str) -> str:
     page = _apify_scrape(url)
     if not page or len(page) <= len(original):
         return original
-    excerpt = extract_key_sentences(page, query, max_chars=750)
-    return excerpt[:750] if excerpt else original
+    excerpt = extract_key_sentences(page, query, max_chars=WRITER_SNIPPET_CHARS)
+    return excerpt[:WRITER_SNIPPET_CHARS] if excerpt else original
 
 
 @tool("Tavily AI Scraper")
