@@ -4,9 +4,12 @@ from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey
 from datetime import datetime
 import os
 
+from .sqlite_config import configure_sqlite
+
 DATABASE_URL = os.getenv("ASYNC_DATABASE_URL", "sqlite+aiosqlite:///./research.db")
 
 async_engine = create_async_engine(DATABASE_URL, echo=False, future=True)
+configure_sqlite(async_engine.sync_engine)
 AsyncSessionLocal = sessionmaker(async_engine, class_=AsyncSession, expire_on_commit=False)
 Base = declarative_base()
 

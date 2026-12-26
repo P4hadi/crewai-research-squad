@@ -4,9 +4,12 @@ from sqlalchemy.orm import sessionmaker, relationship
 from datetime import datetime
 import os
 
+from .sqlite_config import configure_sqlite
+
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./research.db")
 
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+configure_sqlite(engine)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
