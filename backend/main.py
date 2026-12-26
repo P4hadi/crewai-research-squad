@@ -12,11 +12,14 @@ from backend.tools.search_tools import (
     EXCLUDED_SEARCH_URLS,
     EXCLUDED_SEARCH_DOMAINS,
     APIFY_TIMEOUT_SECONDS,
+    WRITER_SNIPPET_CHARS,
+    apify_session,
     enrich_snippet,
     search_tavily_results,
 )
 from datetime import datetime, timezone
 from .models import SessionCreate, SourceResponse, SourceApprove, SessionStatus
+from .tasks.crew_tasks import prose_word_count
 from .crew import HierarchicalResearchCrew
 from .agents.crew_agents import get_research_llm, log_provider_split
 from pathlib import Path
@@ -98,6 +101,7 @@ def compute_integrity_metrics(final_report: str | None, approved_sources: list) 
 
     return {
         "body_word_count": body_word_count,
+        "prose_word_count": prose_word_count(body),
         "sections_cited": sections_cited,
         "total_sections": total_sections,
         "citation_coverage_pct": citation_coverage_pct,
@@ -208,7 +212,7 @@ def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: se
         title = _clean_title(title, url)
 
         snippet = meta.get("snippet", "") if isinstance(meta, dict) else ""
-        snippet = snippet or block[:750]
+        snippet = snippet or block[:WRITER_SNIPPET_CHARS]
         sources.append(Source(
             session_id=session_id,
             title=title,
@@ -260,7 +264,8 @@ async def run_research_phase_task(session_id: int, topic: str):
                 result_str = await _run_research_phase_token_saver(topic)
             else:
                 crew = HierarchicalResearchCrew(Path(__file__).resolve().parent.parent)
-                result = await asyncio.to_thread(crew.run_research_phase, topic)
+                with apify_session():
+                    result = await asyncio.to_thread(crew.run_research_phase, topic)
                 result_str = str(result)
 
             session = await db.get(ResearchSession, session_id)
@@ -352,7 +357,12 @@ async def _run_research_phase_token_saver(topic: str) -> str:
     top_sources = list(ranked.values())
 
     if os.getenv("APIFY_API_TOKEN", "").strip():
-        await asyncio.gather(*(_enrich_source(source) for source in top_sources[:3]))
+        # Dispatch one page at a time so a 402 can prevent the next paid run.
+        with apify_session() as blocked:
+            for source in top_sources[:3]:
+                await _enrich_source(source)
+                if blocked.is_set():
+                    break
 
     lines = []
     for i, c in enumerate(top_sources, 1):
@@ -468,34 +478,18 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
                     citable_sources.append(s)
 
             sources_str = "\n".join([
-                f"[{s['citation_num']}] **{s['title']}**\n    URL: {s['url']}\n    Snippet: {s.get('snippet', '')[:750]}"
+                f"[{s['citation_num']}] **{s['title']}**\n    URL: {s['url']}\n    Snippet: {s.get('snippet', '')[:WRITER_SNIPPET_CHARS]}"
                 for s in citable_sources
             ]) or "No citable sources with real URLs were approved."
 
             writing_output = await asyncio.to_thread(crew.run_writing_phase, topic, sources_str, output_file, special_instructions)
-            # Capture the crew's raw text result as a fallback source of report content
-            raw_report = ""
-            try:
-                raw_report = getattr(writing_output, "raw", None) or getattr(writing_output, "raw_output", None) or str(writing_output) or ""
-            except Exception:
-                raw_report = str(writing_output) if writing_output else ""
-
-            # Deterministically format the References section in Python using approved sources.
-            # IMPORTANT: This must run REGARDLESS of whether the file write succeeded, because the
-            # crew may fail to write the file (Session 36 bug) while still returning a valid report.
-            # Source of content: the file if it exists, otherwise the crew's raw result string.
-            content = ""
-            if os.path.exists(output_file):
-                try:
-                    with open(output_file, "r", encoding="utf-8", errors="replace") as f:
-                        content = f.read()
-                except Exception as e:
-                    logger.error(f"Could not read output file for session {session_id}: {e}")
-                    content = ""
-            if not content.strip():
-                content = raw_report or ""
-
-            if content.strip():
+            # A revision can reuse a session ID. The previous file may still
+            # exist even when CrewAI returned a new, validated draft.
+            if isinstance(writing_output, str):
+                content = writing_output
+            else:
+                content = getattr(writing_output, "raw", None) or getattr(writing_output, "raw_output", None)
+            if content and content.strip():
                 # Clean markdown: strip leading/trailing fences or whitespace
                 content = content.strip()
                 content = re.sub(r'^```(?:markdown)?\s*', '', content)
@@ -559,8 +553,7 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
                 except Exception as e:
                     logger.error(f"Could not write BibTeX file for session {session_id}: {e}")
             else:
-                # Nothing usable came back — mark failed instead of pretending success.
-                final_content = ""
+                raise ValueError("Writer returned no report for this session")
 
             session = await db.get(ResearchSession, session_id)
             if session:
