@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,16 +11,14 @@ from backend.tools.search_tools import (
     VERIFIED_SEARCH_SOURCES,
     EXCLUDED_SEARCH_URLS,
     EXCLUDED_SEARCH_DOMAINS,
-    DEFAULT_BLOCKED_DOMAINS,
-    tavily_search,
-    execute_tavily_search,
-    extract_key_sentences,
+    APIFY_TIMEOUT_SECONDS,
+    enrich_snippet,
+    search_tavily_results,
 )
 from datetime import datetime, timezone
 from .models import SessionCreate, SourceResponse, SourceApprove, SessionStatus
 from .crew import HierarchicalResearchCrew
-from .agents.crew_agents import get_configured_llm
-from crewai import LLM
+from .agents.crew_agents import get_research_llm, log_provider_split
 from pathlib import Path
 import asyncio
 import json
@@ -33,35 +32,16 @@ logger = logging.getLogger(__name__)
 load_dotenv()
 TOKEN_SAVER_MODE = os.getenv("TOKEN_SAVER_MODE", "true").lower() == "true"
 
-app = FastAPI()
-shared_llm = get_configured_llm()
-# Planner LLM (token-saver mode): a separate instance capped at max_tokens=600 so
-# reasoning models like gpt-oss-20b have sufficient token budget to output the JSON queries.
-planner_llm = LLM(
-    model=shared_llm.model,
-    api_key=getattr(shared_llm, "api_key", None),
-    base_url=getattr(shared_llm, "base_url", None),
-    provider=getattr(shared_llm, "provider", "groq"),
-    temperature=0.3,
-    max_tokens=600,
-)
 
-def _run_planner(topic: str) -> str:
-    """Step A: 1 short Groq call (max_tokens=600) returning 3 search queries."""
-    prompt = (
-        f"Generate exactly 3 concise, high-quality web search queries for the research topic: '{topic}'.\n"
-        "Return ONLY a JSON array of 3 strings, e.g. [\"query one\", \"query two\", \"query three\"]. "
-        "No prose, no markdown fences."
-    )
-    try:
-        raw = planner_llm.call(messages=[{"role": "user", "content": prompt}])
-    except Exception as exc:
-        logger.error(f"[TOKEN-SAVER] Planner LLM call failed: {exc}")
-        raw = f"[{json.dumps(topic)}]"
-    return raw.strip()
-
-async def startup_event():
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    log_provider_split()
     await init_db()
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
+
 
 async def get_db():
     async with AsyncSessionLocal() as db:
@@ -227,7 +207,8 @@ def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: se
         # Clean up bare/short site-name titles (e.g. "Medium", "Home")
         title = _clean_title(title, url)
 
-        snippet = block[:1000]
+        snippet = meta.get("snippet", "") if isinstance(meta, dict) else ""
+        snippet = snippet or block[:750]
         sources.append(Source(
             session_id=session_id,
             title=title,
@@ -236,8 +217,8 @@ def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: se
             status="pending"
         ))
 
-    # Supplement from registry if fewer than 3 distinct verified sources
-    if len(sources) < 3 and VERIFIED_SEARCH_SOURCES:
+    # Only supplement agent dossiers. Ranked results already include the best candidates.
+    if not TOKEN_SAVER_MODE and len(sources) < 3 and VERIFIED_SEARCH_SOURCES:
         for v_url, v_meta in list(VERIFIED_SEARCH_SOURCES.items()):
             if len(sources) >= 5:
                 break
@@ -278,8 +259,7 @@ async def run_research_phase_task(session_id: int, topic: str):
                 # ── Token-Saver Mode Phase 1: 1 Planner LLM call + deterministic Python ──────
                 result_str = await _run_research_phase_token_saver(topic)
             else:
-                # ── Existing 5-agent CrewAI Phase 1 pipeline (unchanged) ─────────────────────
-                crew = HierarchicalResearchCrew(Path(__file__).resolve().parent.parent, llm=shared_llm)
+                crew = HierarchicalResearchCrew(Path(__file__).resolve().parent.parent)
                 result = await asyncio.to_thread(crew.run_research_phase, topic)
                 result_str = str(result)
 
@@ -320,78 +300,21 @@ async def run_research_phase_task(session_id: int, topic: str):
 
 
 async def _run_research_phase_token_saver(topic: str) -> str:
-    """Token-Saver Phase 1: 1 Groq Planner call (max_tokens=200) + deterministic Python retrieval/ranking.
-
-    Steps:
-      A) Planner: 1 short LLM call returning 3 search queries as JSON.
-      B) Tavily Search directly in Python for each query (0 LLM tokens), respecting blocklist.
-      C) Deterministic ranking + filtering: dedupe URLs, boost authority domains,
-         take top 5-6 sources, run extract_key_sentences(..., max_chars=400) on each
-         snippet, register in VERIFIED_SEARCH_SOURCES, save to SQLite as AWAITING_APPROVAL.
-    Returns a formatted string compatible with parse_dossier_to_sources.
-    """
-    # ── Step A: Planner (1 LLM call, max_tokens=200) ─────────────────────────────────
-    # Wrap blocking Planner LLM call in asyncio.to_thread to avoid blocking FastAPI event loop
+    """Plan once, rank Tavily results in Python, then enrich only the leaders."""
     raw_planner = await asyncio.to_thread(_run_planner, topic)
     queries = _parse_planner_queries(raw_planner, topic)
-    logger.info(f"[TOKEN-SAVER] Planner returned {len(queries)} queries for '{topic}': {queries}")
+    logger.info("[TOKEN-SAVER] Planner returned %d queries.", len(queries))
 
-    # ── Step B & C: Deterministic search + ranking + filtering ──────
-    # Collect candidate (url, title, snippet, query) tuples across all queries
-    candidates = []  # list of dicts: url, title, snippet, query
+    candidates = []
     seen_urls = set()
-    blocked_domains = set(DEFAULT_BLOCKED_DOMAINS) | set(EXCLUDED_SEARCH_DOMAINS)
-
-    # Helper function to execute synchronously in a thread
-    def run_tavily_searches_sync():
-        for query in queries:
-            try:
-                # Use plain Python helper to avoid CrewAI Tool wrapper issues
-                search_text = execute_tavily_search(query)
-            except Exception as exc:
-                logger.warning(f"[TOKEN-SAVER] Tavily search failed for query '{query}': {exc}")
+    for query in queries:
+        results = await asyncio.to_thread(search_tavily_results, query)
+        for candidate in results:
+            if candidate["url"] in seen_urls:
                 continue
+            seen_urls.add(candidate["url"])
+            candidates.append(candidate)
 
-            # Parse the formatted results to extract URL/title/snippet per result block
-            blocks = re.split(r'\n### Result \d+:\s*', search_text)
-            for block in blocks[1:]:  # skip pre-first-result text (e.g. Direct AI Answer)
-                title_match = re.match(r'([^\n]+)', block.strip())
-                title = title_match.group(1).strip() if title_match else "Verified Source"
-                url_match = re.search(r'\*\*URL:\*\* (https?://[^\s]+)', block)
-                snippet_match = re.search(r'\*\*Content:\*\*(.*?)(?=\n###|\Z)', block, re.DOTALL)
-                url = url_match.group(1).strip() if url_match else ""
-                snippet = snippet_match.group(1).strip() if snippet_match else ""
-
-                if not url or not url.startswith("http"):
-                    continue
-                if url in seen_urls or url in EXCLUDED_SEARCH_URLS:
-                    continue
-                domain = re.sub(r'https?://', '', url.split('#')[0]).split('/')[0].replace('www.', '')
-                if domain in blocked_domains:
-                    continue
-
-                seen_urls.add(url)
-                candidates.append({
-                    "url": url,
-                    "title": title,
-                    "snippet": snippet,
-                    "query": query,
-                    "domain": domain,
-                })
-
-        # Also register into VERIFIED_SEARCH_SOURCES so whitelist parsing downstream works
-        for c in candidates:
-            if c["url"] not in VERIFIED_SEARCH_SOURCES:
-                VERIFIED_SEARCH_SOURCES[c["url"]] = {
-                    "title": c["title"],
-                    "snippet": c["snippet"][:750],
-                }
-                VERIFIED_SEARCH_URLS.add(c["url"])
-
-    # Run Tavily search loop in separate thread
-    await asyncio.to_thread(run_tavily_searches_sync)
-
-    # ── Step C: Rank & filter ────────────────────────────────────────────────────────
     authority_boosted = {".gov", ".edu", ".ac.in", ".europa.eu"}
     authority_domains = {
         "worldbank.org", "ieee.org", "nature.com", "imd.gov.in", "arxiv.org",
@@ -404,7 +327,7 @@ async def _run_research_phase_token_saver(topic: str) -> str:
         # Domain authority boosts
         if any(domain.endswith(d) for d in authority_boosted):
             score += 12
-        if any(d in domain for d in authority_domains):
+        if any(domain == d or domain.endswith("." + d) for d in authority_domains):
             score += 10
         # Query keyword overlap
         query_words = {w.lower() for w in re.findall(r'\w+', c["query"]) if len(w) > 2}
@@ -419,21 +342,26 @@ async def _run_research_phase_token_saver(topic: str) -> str:
         return score
 
     candidates.sort(key=score_candidate, reverse=True)
-    top_sources = candidates[:6]
+    # The approval parser accepts one source per domain. Spend crawl slots on
+    # distinct publishers so enrichment survives that filter.
+    ranked = {}
+    for candidate in candidates:
+        ranked.setdefault(candidate["domain"], candidate)
+        if len(ranked) == 6:
+            break
+    top_sources = list(ranked.values())
 
-    # Build output string in the dossier format parse_dossier_to_sources expects
-    # (blocks separated by "\n### ...", containing a URL).
+    if os.getenv("APIFY_API_TOKEN", "").strip():
+        await asyncio.gather(*(_enrich_source(source) for source in top_sources[:3]))
+
     lines = []
     for i, c in enumerate(top_sources, 1):
-        # Run extractive pre-filter on each snippet (0 LLM tokens)
-        filtered = extract_key_sentences(c["snippet"], c["query"], max_chars=600)
-        snippet = filtered if filtered else c["snippet"][:600]
+        snippet = c["snippet"]
         # Clean up bare/short site-name titles (e.g. "Medium", "Home")
         title = _clean_title(c["title"], c["url"])
-        # Update registry with compressed snippet
         VERIFIED_SEARCH_SOURCES[c["url"]] = {
             "title": title,
-            "snippet": snippet[:600],
+            "snippet": snippet,
         }
         VERIFIED_SEARCH_URLS.add(c["url"])
         lines.append(
@@ -443,38 +371,38 @@ async def _run_research_phase_token_saver(topic: str) -> str:
         )
 
     result_str = "\n".join(lines)
-    if not result_str.strip():
-        result_str = (
-            f"### Source 1: {topic} Research\n"
-            f"- **URL:** https://en.wikipedia.org/wiki/{topic.replace(' ', '_')}\n"
-            f"- **Content:** No Tavily results returned for the planned queries.\n"
-        )
-    logger.info(
-        "[TOKEN-SAVER] Phase 1 completed using 1 Planner LLM call + deterministic Python "
-        f"retrieval/ranking (saved ~80% Groq tokens). Sources: {len(top_sources)}"
-    )
-    # Write execution log entry so Streamlit Live Execution Logs show this status
+    message = f"[TOKEN-SAVER] Research complete. Ranked sources: {len(top_sources)}"
+    logger.info(message)
     log_file = "output/crew_execution.log"
     os.makedirs(os.path.dirname(log_file), exist_ok=True)
     with open(log_file, "a", encoding="utf-8") as f:
-        f.write(
-            "[TOKEN-SAVER] Phase 1 completed using 1 Planner LLM call + deterministic Python "
-            f"retrieval/ranking (saved ~80% Groq tokens). Sources: {len(top_sources)}\n"
-        )
+        f.write(message + "\n")
     return result_str
 
 
+async def _enrich_source(source: dict[str, str]) -> None:
+    """Keep the original Tavily excerpt if this page fails or adds no detail."""
+    try:
+        source["snippet"] = await asyncio.wait_for(
+            asyncio.to_thread(enrich_snippet, source["url"], source["query"], source["snippet"]),
+            timeout=APIFY_TIMEOUT_SECONDS + 2,
+        )
+    except Exception as exc:
+        # A single optional crawler failure must not cancel other ranked URLs.
+        logger.debug("Keeping Tavily excerpt (%s)", type(exc).__name__)
+
+
 def _run_planner(topic: str) -> str:
-    """Step A: 1 short Groq call (max_tokens=200) returning 3 search queries."""
+    """Request three search queries in one planning call."""
     prompt = (
         f"Generate exactly 3 concise, high-quality web search queries for the research topic: '{topic}'.\n"
         "Return ONLY a JSON array of 3 strings, e.g. [\"query one\", \"query two\", \"query three\"]. "
         "No prose, no markdown fences."
     )
     try:
-        raw = planner_llm.call(messages=[{"role": "user", "content": prompt}])
+        raw = get_research_llm(planning=True).call(messages=[{"role": "user", "content": prompt}])
     except Exception as exc:
-        logger.error(f"[TOKEN-SAVER] Planner LLM call failed: {exc}")
+        logger.warning("Planner failed (%s). Using the original topic.", type(exc).__name__)
         raw = f"[{json.dumps(topic)}]"
     return raw.strip()
 
@@ -520,32 +448,27 @@ def _parse_planner_queries(raw: str, topic: str) -> list[str]:
 async def run_writing_phase_task(session_id: int, topic: str, approved_sources_data: list, special_instructions: str | None = None):
     async with AsyncSessionLocal() as db:
         try:
-            crew = HierarchicalResearchCrew(Path(__file__).resolve().parent.parent, llm=shared_llm)
+            crew = HierarchicalResearchCrew(Path(__file__).resolve().parent.parent)
             output_file = str(Path(__file__).resolve().parent.parent / "output" / f"session_{session_id}.md")
 
-            # Ensure VERIFIED_SEARCH_SOURCES is populated from previous research step
-            # If not, use the approved_sources_data directly for title fallback
             citable_sources = []
-            for i, s in enumerate(approved_sources_data, 1):
-                url = s.get("url", "").split("#")[0]
+            for s in approved_sources_data:
+                url = (s.get("url") or "").split("#")[0]
                 if url and url.startswith("http") and PLACEHOLDER_URL not in url:
-                    # Prefer verified source title (registry now stores dicts), fallback to original
-                    s["citation_num"] = i
-                    meta = VERIFIED_SEARCH_SOURCES.get(url, s.get("title", "Verified Source"))
-                    if isinstance(meta, dict):
-                        s["title"] = meta.get("title", s.get("title", "Verified Source"))
-                        # Include compact snippet from Tavily for Writer grounding
-                        s["snippet"] = meta.get("snippet", "")
-                    else:
-                        s["title"] = meta if meta else s.get("title", "Verified Source")
-                        s["snippet"] = ""
+                    s["citation_num"] = len(citable_sources) + 1
+                    # Prefer the approved snapshot, including after a backend restart.
+                    meta = VERIFIED_SEARCH_SOURCES.get(url, {})
+                    if not isinstance(meta, dict):
+                        meta = {}
+                    s["title"] = s.get("title") or meta.get("title")
+                    s["snippet"] = s.get("snippet") or meta.get("snippet") or ""
                     if not s["title"] or s["title"] == "Verified Source":
                          domain = re.sub(r'https?://', '', url).split('/')[0].replace('www.', '')
                          s["title"] = domain.capitalize()
                     citable_sources.append(s)
 
             sources_str = "\n".join([
-                f"[{s['citation_num']}] **{s['title']}**\n    URL: {s['url']}\n    Snippet: {s.get('snippet', '')[:600]}"
+                f"[{s['citation_num']}] **{s['title']}**\n    URL: {s['url']}\n    Snippet: {s.get('snippet', '')[:750]}"
                 for s in citable_sources
             ]) or "No citable sources with real URLs were approved."
 

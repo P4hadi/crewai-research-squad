@@ -1,8 +1,9 @@
-"""Hybrid Multi-Tier Retrieval Pipeline: Tavily AI (Tier 1 & 2) + Apify Fallback (Tier 3)."""
+"""Tavily discovery and extraction with optional, bounded Apify enrichment."""
 
 import os
 import logging
-from typing import Any, Dict, List
+from typing import Dict
+from urllib.parse import urlsplit
 from crewai.tools import tool
 import requests
 import re
@@ -29,8 +30,9 @@ def extract_key_sentences(text: str, query: str, max_chars: int = 750) -> str:
     quantitative/factual markers (digits, %, Rs, ₹, $, years 20xx), and keeps only
     the highest-value sentences up to max_chars.
     """
-    if not text or len(text.strip()) <= max_chars:
-        return text or ""
+    text = (text or "").strip()
+    if len(text) <= max_chars:
+        return text
 
     # Split into sentences using punctuation boundaries
     raw_sentences = re.split(r'(?<=[.!?])\s+', text)
@@ -93,12 +95,11 @@ def clear_verified_sources():
     VERIFIED_SEARCH_SOURCES.clear()
     VERIFIED_SEARCH_URLS.clear()
 
-@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
-def execute_tavily_search(query: str) -> str:
-    """Core Tavily search logic in plain Python (zero CrewAI Tool wrapper overhead)."""
+def search_tavily_results(query: str) -> list[dict[str, str]]:
+    """Return structured results so ranking sees every URL before tool truncation."""
     api_key = os.getenv("TAVILY_API_KEY")
     if not api_key:
-        return "Error: TAVILY_API_KEY is missing from environment variables."
+        return []
 
     url = "https://api.tavily.com/search"
     payload = {
@@ -106,7 +107,7 @@ def execute_tavily_search(query: str) -> str:
         "query": query,
         "search_depth": "advanced",
         "max_results": 10,
-        "include_answer": True
+        "include_answer": False
     }
     # Always include the low-authority blocklist, plus any user-excluded domains
     excluded_domains = set(DEFAULT_BLOCKED_DOMAINS) | set(EXCLUDED_SEARCH_DOMAINS)
@@ -115,100 +116,104 @@ def execute_tavily_search(query: str) -> str:
 
     try:
         response = requests.post(url, json=payload, timeout=15)
-        if response.status_code != 200:
-            logger.warning("[Hybrid Scraper] Tavily Search API error: Status code %s", response.status_code)
-            return f"Tavily API error: Status code {response.status_code}"
-
+        response.raise_for_status()
         data = response.json()
-        formatted_results = []
+        items = data.get("results", []) if isinstance(data, dict) else []
+        if not isinstance(items, list):
+            return []
+    except (requests.RequestException, ValueError):
+        logger.warning("Tavily search failed. Skipping query.")
+        return []
 
-        if "answer" in data and data["answer"]:
-            formatted_results.append(f"### Direct AI Answer:\n{data['answer']}\n")
+    results = []
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("url"), str):
+            continue
+        source_url = (item.get("url") or "").strip().split("#")[0]
+        try:
+            parsed = urlsplit(source_url)
+        except ValueError:
+            continue
+        domain = (parsed.hostname or "").removeprefix("www.")
+        if parsed.scheme not in ("https", "http") or not domain or source_url in EXCLUDED_SEARCH_URLS:
+            continue
+        if any(domain == d or domain.endswith("." + d) for d in excluded_domains):
+            continue
+        title = str(item.get("title") or "Verified Source").strip()
+        snippet = extract_key_sentences(str(item.get("content") or ""), query, max_chars=750)
+        VERIFIED_SEARCH_URLS.add(source_url)
+        VERIFIED_SEARCH_SOURCES[source_url] = {"title": title, "snippet": snippet}
+        results.append({
+            "url": source_url,
+            "domain": domain,
+            "title": title,
+            "snippet": snippet,
+            "query": query,
+        })
+    return results
 
-        for i, item in enumerate(data.get("results", []), start=1):
-            title = item.get("title", "No Title")
-            source_url = item.get("url", "")
-            snippet = item.get("content", "No content available.")
-            # Register verified URL and title/snippet mapping (skip excluded URLs/domains)
-            _base_domain = source_url.split('#')[0]
-            import re as _re
-            _domain = _re.sub(r'https?://', '', _base_domain).split('/')[0].replace('www.', '')
-            if source_url.startswith("http") and source_url not in EXCLUDED_SEARCH_URLS and _domain not in EXCLUDED_SEARCH_DOMAINS:
-                VERIFIED_SEARCH_URLS.add(source_url)
-                # Store compact snippet (~600 chars) for Writer grounding
-                compact_snippet = snippet[:600].strip()
-                VERIFIED_SEARCH_SOURCES[source_url] = {"title": title, "snippet": compact_snippet}
-            # Extractive pre-filter: keep only high-signal factual sentences (cuts Groq token usage)
-            filtered_snippet = extract_key_sentences(snippet, query, max_chars=600)
-            # Truncate each content snippet to ~600 chars to stay under Groq TPM limits while giving rich context
-            content = (filtered_snippet[:600] + "...") if len(filtered_snippet) > 600 else filtered_snippet
-            formatted_results.append(
-                f"### Result {i}: {title}\n- **URL:** {source_url}\n- **Content:** {content}\n"
-            )
 
-        result = "\n".join(formatted_results)
-        # Cap total tool output to ~2,200 chars (~2,000 tokens) so each Searcher turn
-        # stays comfortably under Groq's per-minute token limit.
-        if len(result) > 2200:
-            result = result[:2200] + "\n...(truncated to stay within model context)"
-        logger.info("[Hybrid Scraper] Tavily Search returned %d chars for query '%s'.", len(result), query)
-        return result
-    except Exception as exc:
-        logger.exception("[Hybrid Scraper] Exception in Tavily Search: %s", exc)
-        return f"Error executing Tavily search: {str(exc)}"
+def execute_tavily_search(query: str) -> str:
+    """Keep the CrewAI tool response compact while retaining complete metadata."""
+    results = search_tavily_results(query)
+    if not results:
+        return "No Tavily results available for this query."
+    blocks = [
+        f"### Result {i}: {item['title']}\n- **URL:** {item['url']}\n- **Content:** {item['snippet']}\n"
+        for i, item in enumerate(results, start=1)
+    ]
+    return "\n".join(blocks)[:2200]
+
 
 @tool("Tavily AI Search")
 def tavily_search(query: str) -> str:
     """Search the web for up-to-date facts, empirical benchmarks, and citations using Tavily AI."""
     return execute_tavily_search(query)
 
+
+APIFY_TIMEOUT_SECONDS = 25
+
+
 def _apify_scrape(url: str) -> str:
-    """Tier 3: Apify fallback scraper using website-content-crawler Actor."""
-    api_token = os.getenv("APIFY_API_TOKEN")
-    if not api_token:
-        logger.info("[Hybrid Scraper] APIFY_API_TOKEN not set. Skipping Apify fallback.")
+    """Run one bounded crawl and read its dataset in the same HTTP request."""
+    token = os.getenv("APIFY_API_TOKEN", "").strip()
+    if not token or url not in VERIFIED_SEARCH_URLS:
         return ""
 
     try:
-        from apify_client import ApifyClient
-        client = ApifyClient(api_token)
-
-        run_input = {
-            "startUrls": [{"url": url}],
-            "maxCrawlPages": 1,
-            "maxCrawlDepth": 0,
-            "outputFormats": ["markdown"],
-            "removeCookieWarnings": True,
-            "respectRobotsTxtFile": False,
-        }
-
-        logger.info("[Hybrid Scraper] Triggering Apify for %s...", url)
-        run = client.actor("apify/website-content-crawler").call(
-            run_input=run_input,
-            timeout_secs=45,
+        response = requests.post(
+            "https://api.apify.com/v2/acts/apify~website-content-crawler/run-sync-get-dataset-items",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"timeout": APIFY_TIMEOUT_SECONDS},
+            json={
+                "startUrls": [{"url": url}],
+                "maxCrawlPages": 1,
+                "maxCrawlDepth": 0,
+                "saveMarkdown": True,
+            },
+            timeout=APIFY_TIMEOUT_SECONDS,
         )
-
-        dataset_id = run.get("defaultDatasetId") if isinstance(run, dict) else getattr(run, "default_dataset_id", None)
-        if not dataset_id:
-            logger.warning("[Hybrid Scraper] Apify returned no dataset ID.")
+        response.raise_for_status()
+        items = response.json()
+        if not isinstance(items, list) or not items:
             return ""
-
-        dataset_items = client.dataset(dataset_id).list_items().items
-        if not dataset_items:
-            logger.info("[Hybrid Scraper] Apify returned no dataset items.")
+        item = items[0]
+        if not isinstance(item, dict):
             return ""
-
-        first_item = dataset_items[0]
-        content = first_item.get("markdown", "") or first_item.get("text", "") or first_item.get("content", "")
-        if content:
-            logger.info("[Hybrid Scraper] Apify extracted %d chars for %s.", len(content), url)
-            return content[:2500]
-        else:
-            logger.info("[Hybrid Scraper] Apify returned empty content.")
-            return ""
-    except Exception as exc:
-        logger.warning("[Hybrid Scraper] Apify extraction failed for %s: %s", url, exc)
+        content = item.get("text") or item.get("markdown")
+        return content.strip() if isinstance(content, str) else ""
+    except (requests.RequestException, ValueError):
         return ""
+
+
+def enrich_snippet(url: str, query: str, original: str) -> str:
+    """Distill only useful page content. A worker never mutates the registry."""
+    page = _apify_scrape(url)
+    if not page or len(page) <= len(original):
+        return original
+    excerpt = extract_key_sentences(page, query, max_chars=750)
+    return excerpt[:750] if excerpt else original
+
 
 @tool("Tavily AI Scraper")
 @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
@@ -241,14 +246,17 @@ def tavily_scraper(url: str) -> str:
                     logger.info("[Hybrid Scraper] Tavily returned thin/empty content (%d chars) for %s. Triggering Apify fallback...", len(tavily_content) if tavily_content else 0, url)
             else:
                 logger.info("[Hybrid Scraper] Tavily returned no results for %s. Triggering Apify fallback...", url)
-    except Exception as exc:
-        logger.warning("[Hybrid Scraper] Tavily extraction exception: %s. Triggering Apify fallback...", exc)
+    except (requests.RequestException, ValueError):
+        logger.warning("Tavily extraction failed. Trying Apify.")
 
     # Tier 3: Apify fallback
     apify_content = _apify_scrape(url)
     if apify_content:
-        return apify_content
+        return apify_content[:2500]
 
+    fallback = VERIFIED_SEARCH_SOURCES.get(url, {}).get("snippet")
+    if fallback:
+        return fallback
     return f"[ERROR] Extraction failed for {url} across both Tavily and Apify. Skip this URL or rely on other approved sources."
 
 # Export unified tools for CrewAI agents

@@ -36,6 +36,6 @@ report_writing_task:
   expected_output: >
     A publication-ready, 1,200–1,500 word academic markdown document about '{topic}'
     written with 2026 temporal accuracy, featuring deep technical synthesis,
-    at least one comparative table, numbered [1]/[2] citations grounded in {approved_sources},
+    at least one comparative table, numbered [1]/[2] citations grounded in the approved sources above,
     incorporating any special user instructions provided,
     and NO References section (Python appends it deterministically).

@@ -1,6 +1,8 @@
 """Agent definitions and LLM runtime configurations."""
 
+import logging
 import os
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict
 import yaml
@@ -9,46 +11,51 @@ from crewai import Agent, LLM
 from backend.tools.search_tools import free_web_search, scrape_tool
 
 
-_SHARED_LLM = None
+logger = logging.getLogger(__name__)
 
-def get_configured_llm() -> LLM:
-    """Instantiate the unified LLM wrapper according to active environment settings."""
-    global _SHARED_LLM
-    if _SHARED_LLM is not None:
-        return _SHARED_LLM
 
-    provider = os.getenv("LLM_PROVIDER", "gemini").lower().strip()
+def _model_name(provider: str, model: str) -> str:
+    name = model.strip().removeprefix(provider + "/")
+    if name.startswith(("groq/", "gemini/")):
+        raise ValueError(f"Expected a {provider} model")
+    return f"{provider}/{name}"
 
-    if provider == "gemini":
-        model = os.getenv("GEMINI_MODEL", "gemini/gemini-1.5-flash")
-        api_key = os.getenv("GEMINI_API_KEY")
-        if not api_key:
-            raise ValueError("GEMINI_API_KEY is missing from environment")
-        _SHARED_LLM = LLM(model=model, api_key=api_key, temperature=0.3)
-    elif provider == "groq":
-        model = os.getenv("GROQ_MODEL", "groq/openai/gpt-oss-20b")
-        api_key = os.getenv("GROQ_API_KEY")
-        _SHARED_LLM = LLM(
-            model=model,
-            api_key=api_key,
-            temperature=0.3,
-            max_tokens=4096,
-            num_retries=3,
-        )
-    elif provider == "ollama":
-        model = os.getenv("OLLAMA_MODEL", "ollama/llama3.1:8b")
-        base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-        _SHARED_LLM = LLM(
-            model=model,
-            base_url=base_url,
-            temperature=0.3,
-            frequency_penalty=0.3,
-            max_tokens=4096,
-        )
-    else:
-        raise ValueError(f"Unsupported LLM provider '{provider}'.")
 
-    return _SHARED_LLM
+def writer_model() -> str:
+    model = os.getenv("WRITER_MODEL") or os.getenv("GROQ_MODEL") or "openai/gpt-oss-20b"
+    return _model_name("groq", model)
+
+
+def research_model() -> str:
+    if not os.getenv("GEMINI_API_KEY", "").strip():
+        return writer_model()
+    return _model_name("gemini", os.getenv("PLANNER_MODEL") or "gemini-3.5-flash-lite")
+
+
+def log_provider_split() -> None:
+    if not os.getenv("GEMINI_API_KEY", "").strip():
+        logger.warning("GEMINI_API_KEY missing. Falling back to Groq for Phase 1.")
+    logger.info("Phase 1 (Plan/Research): %s | Phase 2 (Write/Cite): %s",
+                research_model(), writer_model())
+
+
+@lru_cache(maxsize=1)
+def get_writer_llm() -> LLM:
+    return LLM(model=writer_model(), api_key=os.getenv("GROQ_API_KEY"),
+               temperature=0.3, max_tokens=4096, num_retries=3)
+
+
+@lru_cache(maxsize=2)
+def get_research_llm(*, planning: bool = False) -> LLM:
+    model = research_model()
+    if model.startswith("groq/"):
+        if not planning:
+            return get_writer_llm()
+        return LLM(model=model, api_key=os.getenv("GROQ_API_KEY"),
+                   temperature=0.3, max_tokens=600)
+    # Gemini 3+ uses the provider's reasoning-aware temperature defaults.
+    return LLM(model=model, api_key=os.environ["GEMINI_API_KEY"],
+               max_tokens=600 if planning else 4096)
 
 
 def load_yaml_config(file_path: Path) -> Dict[str, Any]:
@@ -61,7 +68,6 @@ class ResearchCrewAgents:
 
     def __init__(self, config_dir: Path) -> None:
         self.config = load_yaml_config(config_dir / "agents.yaml")
-        self.llm = get_configured_llm()
 
     def planner(self) -> Agent:
         return Agent(
@@ -69,7 +75,7 @@ class ResearchCrewAgents:
             goal=self.config["planner"]["goal"],
             backstory=self.config["planner"]["backstory"],
             tools=[],
-            llm=self.llm,
+            llm=get_research_llm(),
             allow_delegation=False,
             verbose=False,
             memory=False,
@@ -81,7 +87,7 @@ class ResearchCrewAgents:
             goal=self.config["searcher"]["goal"],
             backstory=self.config["searcher"]["backstory"],
             tools=[free_web_search],
-            llm=self.llm,
+            llm=get_research_llm(),
             allow_delegation=False,
             verbose=False,
             memory=False,
@@ -94,7 +100,7 @@ class ResearchCrewAgents:
             goal=self.config["reader"]["goal"],
             backstory=self.config["reader"]["backstory"],
             tools=[scrape_tool],
-            llm=self.llm,
+            llm=get_research_llm(),
             allow_delegation=False,
             verbose=False,
             memory=False,
@@ -107,7 +113,7 @@ class ResearchCrewAgents:
             goal=self.config["critic"]["goal"],
             backstory=self.config["critic"]["backstory"],
             tools=[],
-            llm=self.llm,
+            llm=get_research_llm(),
             allow_delegation=False,
             verbose=False,
             memory=False,
@@ -119,7 +125,7 @@ class ResearchCrewAgents:
             goal=self.config["writer"]["goal"],
             backstory=self.config["writer"]["backstory"],
             tools=[],
-            llm=self.llm,
+            llm=get_writer_llm(),
             allow_delegation=False,
             verbose=True,
             memory=False,
