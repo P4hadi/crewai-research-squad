@@ -1,3 +1,20 @@
+import os
+
+# Load LiteLLM's local catalog on the startup thread before CrewAI or any
+# background tasks can race its logging and diagnostics imports.
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
+import litellm
+
+try:
+    import litellm.constants
+    import litellm.rust_bridge.catalog
+    import litellm.rust_bridge.configuration
+    import litellm.types.secret_managers.main
+except ImportError:
+    # Older LiteLLM releases may omit the Rust bridge.
+    pass
+
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks
 from fastapi.responses import Response
@@ -26,7 +43,6 @@ from pathlib import Path
 import asyncio
 import json
 import logging
-import os
 import re
 from dotenv import load_dotenv
 

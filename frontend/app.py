@@ -82,9 +82,17 @@ if st.session_state.get("session_id") is None:
     topic = st.text_input("Enter your research topic:", placeholder="e.g., Quantum Computing Trends 2026")
     if st.button("🚀 Initiate Mission"):
         if topic:
-            r = requests.post(f"{BACKEND_URL}/sessions", json={"topic": topic}, timeout=10)
-            st.session_state.session_id = r.json()["id"]
-            st.rerun()
+            try:
+                response = requests.post(f"{BACKEND_URL}/sessions", json={"topic": topic}, timeout=20)
+                response.raise_for_status()
+                session_id = response.json()["id"]
+            except requests.exceptions.Timeout:
+                st.error("The server took too long to respond. Check Research History before trying again.")
+            except requests.exceptions.RequestException:
+                st.error("Could not start the investigation. Check the backend connection and try again.")
+            else:
+                st.session_state.session_id = session_id
+                st.rerun()
         else:
             st.warning("Please enter a topic.")
 else:
