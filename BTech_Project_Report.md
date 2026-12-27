@@ -3,99 +3,113 @@
 **Developer:** P4hadi  
 **Year:** 2026  
 **Domain:** Artificial Intelligence & Machine Learning  
-**Build:** v1.0 (frozen production build)
-
----
+**Implementation reviewed:** `d8f6691`<br>
+**Original evaluation:** v1.0, Sessions 3–5 (Section 6)
 
 ## 1. Executive Summary
 
-Automated academic research has always suffered from three compounding problems: large language models hallucinate facts, their training data has a hard cutoff that leaves them blind to recent developments, and the web itself fights back — Cloudflare walls, rate limits, and JavaScript-rendered pages defeat naive scrapers within seconds. The **Autonomous Research Assistant Crew** attacks these problems directly. It is a production-grade, full-stack, multi-agent platform that autonomously researches, verifies, and synthesizes publication-ready literature reviews, grounded in live 2026 web intelligence, with a human reviewer sitting in the loop before any final synthesis occurs.
+The Autonomous Research Assistant Crew helps a student turn a research question into a literature review. A reviewer chooses the evidence before the system drafts the report. This gives the reviewer a chance to reject irrelevant links, request different sources, and narrow the scope of the analysis.
 
-The system runs a five-agent CrewAI sequential pipeline (Planner, Searcher, Deep Parser, Editorial Critic, Academic Writer) over a FastAPI async backend, an async SQLite persistence layer, and a Streamlit dashboard. Retrieval uses a hybrid three-tier pipeline — Tavily AI Search and Extract, with an Apify `website-content-crawler` fallback for bot-protected pages. The production LLM is Groq Cloud (`groq/openai/gpt-oss-20b`) with explicit rate-limit pacing (`max_rpm=2`, `num_retries=3`) and 2,200-char Tavily output truncation sized to Groq's 8,000 TPM free-tier ceiling. A strict Tavily URL whitelist blocks hallucinated DOIs at parse time; 250-char Tavily snippets ground every Writer claim; and a deterministic post-processor rebuilds the IEEE References section and BibTeX `.bib` file from approved sources only. The final report is persisted to the SQLite `sessions.final_report` column as the single source of truth, so the Streamlit UI renders from the API — never from a fragile local file path.
+The default workflow uses one language-model call to plan searches. Python retrieves and ranks the results. An alternative workflow delegates discovery to four CrewAI agents. Both routes pause for human approval before a CrewAI writer synthesizes the selected evidence. The backend builds the bibliography, stores the report in SQLite, and calculates citation and length metrics. The dashboard supports Markdown, BibTeX, and PDF export.
 
----
+Section 6 preserves the original v1.0 evaluation. The architecture and writing requirements below describe the current implementation. The historical scores apply to the three audited sessions.
 
 ## 2. Problem Statement
 
-Manual literature review is slow, repetitive, and error-prone. Students often spend days chasing references, only to find sources are paywalled or outdated. Automated alternatives exist, but they trade speed for trust: LLMs confabulate citations, scrapers get blocked by anti-bot layers, retrieval payloads overflow context windows and drift off-topic, commercial LLM APIs enforce strict tokens-per-minute ceilings, and fully autonomous pipelines make it impossible for a researcher to catch a bad source before it contaminates the final document.
+A literature review requires relevant sources, an explanation of how they compare, and enough evidence for a reader to check the claims. Language models can produce plausible links or figures that lack support. Search results can also repeat a publisher, omit important context, or provide only a short excerpt.
 
-The specific gaps addressed:
+The project addresses three questions.
 
-- **Hallucinated citations.** The system must only cite URLs that Tavily actually returned, verified, and the user approved — never model-invented links such as fake DOIs.
-- **Ungrounded metrics.** Numbers in the report must trace to retrieved snippet text, not to the Writer's parametric memory.
-- **Context-window / TPM overflow.** Tool outputs are capped so no single turn can blow past the provider's per-minute token budget.
-- **Training-data staleness.** Explicit 2026 temporal context is injected into every agent.
-- **Anti-bot scraping failures.** Managed extraction with a deep-crawl fallback is required.
-- **No human oversight.** A Human-in-the-Loop (HITL) approval gate between research and writing is non-negotiable.
+1. How can the system discover relevant sources while limiting model calls during search?
+2. How can a reviewer control which material reaches the writer and trace a citation back to a selected URL?
+3. Which checks can Python perform on a completed report, and which judgments still require reading the evidence?
 
----
+## 3. Technology Stack
 
-## 3. Technology Stack (Frozen v1.0)
-
-| Category | Technology | Role |
+| Component | Implementation | Responsibility |
 |---|---|---|
-| **Agent Framework** | CrewAI (sequential process) | Five-agent orchestration split into research and writing phases |
-| **LLM (production)** | Groq Cloud API — `groq/openai/gpt-oss-20b` | `max_tokens=4096`, `temperature=0.3`, `num_retries=3`; Crew `max_rpm=2`; 2,200-char Tavily cap under the 8,000 TPM ceiling |
-| **LLM Abstraction** | LiteLLM | Unified provider interface (Gemini/Ollama retained as alternates) |
-| **Backend** | FastAPI + Uvicorn | Async REST API with background task queues |
-| **Database** | SQLite + SQLAlchemy + aiosqlite | Async persistence; `sessions.final_report` as single source of truth |
-| **Frontend** | Streamlit | Dashboard with HITL approval UI, credibility badges, timer, `.md`/`.bib` downloads |
-| **Retrieval** | Tavily AI / Apify | Hybrid 3-tier search & scraping with snippet truncation |
-| **Validation** | Pydantic | Schema enforcement for API data |
-| **Deployment** | Docker Compose | `backend` + `frontend` services; `./research.db`, `./output` volumes |
+| User interface | Streamlit, Requests | Topic entry, history, elapsed time, source approval, metrics, and downloads |
+| Web service | FastAPI, Uvicorn, Pydantic | Request validation, session endpoints, and background research and writing tasks |
+| Orchestration | CrewAI, LiteLLM, PyYAML | Agent roles, task context, provider configuration, and writing instructions |
+| Language models | Groq, Gemini, or Ollama | A configured provider supplies the planner and writer. The Groq branch uses a 4,096-token output budget for the shared model and three retries. |
+| Retrieval | Tavily Search, Tavily Extract, optional Apify | Search results and excerpts, with a separate extraction tool for the Reader |
+| Storage | SQLite, async SQLAlchemy, aiosqlite | Persistent sessions, source decisions, and article content |
+| Export | Python, fpdf2 | Numbered references, Markdown, BibTeX, and PDF |
+| Deployment | Docker Compose or local Python | FastAPI on port 8000 and Streamlit on port 8501 |
 
----
+## 4. System Architecture and Workflow
 
-## 4. System Architecture & End-to-End Workflow
+### 4.1 Session lifecycle
 
-### 4.1 Data Flow
+The dashboard sends a topic to `POST /sessions`. FastAPI creates a `pending` session and schedules discovery in the background. Streamlit polls the session endpoint while the work runs. Successful discovery moves the session to `awaiting_approval`. A research exception leads to `failed`.
 
-1. **Submission:** User enters a topic (and optional special instructions). The frontend POSTs to `/sessions`, creating a row (`status=pending`) and scheduling `run_research_phase_task`.
-2. **Research Phase:** The background task runs four agents sequentially:
-   - **Planner:** Strategy and sub-query decomposition.
-   - **Searcher:** Tavily discovery (max 10 results, exclusion-aware); every returned URL is registered in `VERIFIED_SEARCH_SOURCES` with a 250-char compact snippet.
-   - **Deep Parser (Reader):** Tier 1–3 retrieval (Tavily Extract, Apify fallback) for factual content, capped at 2,500 chars per extraction.
-   - **Editorial Critic:** Relevance filtering and dossier synthesis.
-   - **Whitelist parse:** `parse_dossier_to_sources` admits **only** URLs present in `VERIFIED_SEARCH_SOURCES` into the `sources` table. Any LLM-invented URL (including fake `doi.org` links) is dropped. Sources are stored as `pending`.
-3. **HITL Approval:** Session moves to `awaiting_approval`. UI displays sources with **Credibility Badges** (`🎓` Academic/Gov, `🏛️` Trusted Publisher, `🌐` Wikipedia). The user selects sources, optionally writes **Special Instructions**, then approves or triggers **Reload Sources** (which blacklists current URLs/domains via `EXCLUDED_SEARCH_URLS`/`EXCLUDED_SEARCH_DOMAINS` and re-runs research).
-4. **Writing Phase:** The Academic Writer synthesizes a 900–1,200 word review from the approved sources **with their snippets** (`sources_str`, kept under ~2,000–2,500 chars for TPM safety), honouring the special instructions. The prompt mandates citations in every section — explicitly every paragraph of Implementation Challenges — and forbids "Not specified in sources" columns; tables must use populateable columns (e.g. `Category | Key Evidence | Supporting Source`).
-5. **Post-Processing & Export:** Python deterministically strips any hallucinated References block, rebuilds a clean IEEE `## References` from approved sources, writes `output/session_{id}.md`, generates the `.bib` file, and persists the result to `session.final_report` + `articles` row **before** marking the session `completed`.
-6. **Render:** The Streamlit frontend reads `final_report` from `GET /sessions/{id}` — the database is the single source of truth across Docker container boundaries.
+The reviewer can request a new search or approve a selection. Reloading adds the previous URLs and domains to the exclusion sets, removes the session's old source and article records, and starts discovery again with status `researching`. Approval records each decision, saves the special instructions, and moves the session to `writing`. The writer runs in the background. The dashboard retrieves the saved report when the session reaches `completed`.
 
-### 4.2 Hybrid Three-Tier Retrieval Pipeline
+### 4.2 Source discovery
 
-1. **Tier 1 (Tavily Search):** Advanced semantic search; per-result snippets truncated to ~500 chars; total tool output capped at 2,200 chars; verified URL + 250-char snippet registered per result.
-2. **Tier 2 (Tavily Extract):** Fast content extraction, capped at 2,500 chars; thin results (<500 chars) fall through to Tier 3.
-3. **Tier 3 (Apify Fallback):** Browser-level deep crawl for JS/bot-protected pages, capped at 2,500 chars.
+**Default mode (`TOKEN_SAVER_MODE=true`).** The planner has a 600-token output budget and requests three queries as a JSON array. The parser can recover quoted strings or lines, removes duplicates, and uses the topic if no usable query remains. FastAPI delegates blocking planner and search work to worker threads.
 
-The **Exclusion Registry** (`EXCLUDED_SEARCH_URLS` / `EXCLUDED_SEARCH_DOMAINS`) supports Reload Sources, and the **Verification Registry** (`VERIFIED_SEARCH_SOURCES`) is the whitelist authority for both parsing and References reconstruction.
+Tavily receives an advanced search request for up to ten results per query. The search tool applies blocked domains and reload exclusions. Python removes duplicate URLs and ranks candidates using domain preferences, query overlap, and factual markers such as numbers, percentages, and currency symbols. For example, a government domain earns a ranking boost. The reviewer still needs to check whether the page addresses the topic.
 
-### 4.3 Rate-Limit Engineering
+The ranking stage selects up to six candidates. The parser checks external URLs against the Tavily registry and filters repeated domains. When fewer than three sources survive, it can supplement the list from the registry, up to five entries. An aggregate placeholder can appear if no usable source remains. The writer excludes that placeholder from the bibliography.
 
-Groq's free tier (`openai/gpt-oss-20b`) enforces ~8,000 TPM. The frozen configuration combines three mechanisms: tool-output capping (2,200 chars), Crew-level pacing (`max_rpm=2`, one call per ~30s), and `num_retries=3` on the shared LLM. The Writer prompt additionally avoids duplicating `{approved_sources}` a second time, halving prompt size on the writing turn.
+**Full agent mode (`TOKEN_SAVER_MODE=false`).** A sequential CrewAI process links the Planner's search strategy, the Searcher's Tavily results, the Reader's extracted content, and the Critic's assessment. The Reader tries Tavily Extract first. Thin or failed extractions can trigger Apify's `website-content-crawler` when credentials are available. This route uses the same source review and writing stages as the default route.
 
----
+### 4.3 Human review and writing
 
-## 5. Implementation Details
+The dashboard displays source titles and URLs with checkboxes selected by default. It derives badges from domain patterns. The reviewer can remove sources and enter special instructions, such as a regional focus or a preference for a particular comparison.
 
-- **Backend (`backend/main.py`):** FastAPI app with strict status handling — `awaiting_approval` only on research success, `failed` otherwise (no silent fall-through). `parse_dossier_to_sources` enforces the Tavily whitelist. `run_writing_phase_task` builds `citable_sources` with snippets, runs the Writer, then post-processes unconditionally (file content *or* raw crew output as fallback), persisting to DB before `completed`.
-- **Agents (`backend/agents/crew_agents.py`):** Shared LLM factory (`get_configured_llm`) with provider branches; Groq branch sets `max_tokens=4096`, `num_retries=3`. Five agent initializers with tool gating (Searcher → search tool, Reader → scrape tool, others tool-free) and `max_iter=3` on tool agents.
-- **Tasks (`backend/tasks/crew_tasks.py`):** Factories for planning/search/reading/critic/writing tasks with explicit context chaining; `report_writing_task` loads `report_writing.yaml`.
-- **Config (`backend/config/report_writing.yaml`):** Writing rules — mandatory citations in all sections including every Challenges paragraph, no invented metrics, populateable-table rule, ATX headings only, no meta-leaks, 900–1,200 words.
-- **Persistence (`backend/database_async.py`):** `sessions` (incl. `special_instructions`, `final_report`), `sources`, `articles` tables; `init_db()` creates tables and migrates missing columns gracefully (safe on a fresh empty `research.db`).
-- **Frontend (`frontend/app.py`):** Reads `BACKEND_URL` from env; renders report, word count, and `.md` download from API `final_report`; `.bib` download best-effort from file; credibility badges; special-instructions editor; persistent timer.
-- **Docker deployment:** `Dockerfile` (python:3.10-slim; Uvicorn + Streamlit) and `docker-compose.yml` (`backend` on 8000, `frontend` on 8501; volumes `.:/app`, `./research.db:/app/research.db`, `./output:/app/output`; `GROQ_MODEL` passed through). `.dockerignore` keeps build context small.
+The backend numbers eligible approved sources and sends their titles, URLs, and excerpts to the Writer. The sentence extraction helper defaults to 750 characters. The writing task receives at most **600 characters per source**. The planner and writer have separate generation budgets, and the CrewAI research and writing crews each set `max_rpm=2`.
 
-```bash
-docker compose up --build -d   # start
-docker compose down            # stop (research.db / output/ persist)
-```
+The active [report prompt](backend/config/report_writing.yaml) sets a **1,050-word minimum** and a **1,200–1,500-word target**. It asks the writer to use every approved source, cite claims with bracketed numbers, and omit comparison rows that lack evidence. These instructions guide generation. The backend records the resulting length and coverage without enforcing the word target as a completion condition.
 
-**Fresh DB reset:** stop containers, delete `research.db`, recreate an empty file (`touch research.db`), then `docker compose up --build -d` — `init_db()` recreates all tables.
+| Requested body section | Word target | Evidence and structure |
+|---|---:|---|
+| Abstract | 120–160 | One or two inline citations |
+| Key Technical Trends & Empirical Findings | 320–400 | Three paragraphs with cited findings |
+| Deep Architecture Analysis & Comparative Overview | 300–380 | Two or three paragraphs and a comparison table supported by excerpts |
+| Implementation Challenges & Practical Solutions | 220–300 | Three paragraphs, each with at least one citation |
+| Strategic Conclusion & Future Outlook | 160–220 | Two paragraphs with citations |
 
----
+### 4.4 Final report and exports
+
+Python strips a generated References block and appends numbered Markdown links using the approved source list. The backend stores the final Markdown in `sessions.final_report` and synchronizes the corresponding `articles` record. It also attempts to write `output/session_<id>.md` and `output/session_<id>.bib`. The BibTeX generator uses fixed year and access-date fields, so those entries need bibliographic review.
+
+Streamlit renders the report from the API and removes the leading title from the display to avoid repeating the investigation heading. Markdown downloads use the stored text. BibTeX downloads depend on the shared file. The PDF endpoint renders the saved report on demand, wraps table cells, links numbered references, and converts symbols such as ≤, ≥, and ± to text equivalents.
+
+## 5. Implementation and Verification
+
+### 5.1 Component responsibilities
+
+| Module | Role |
+|---|---|
+| [backend/main.py](backend/main.py) | FastAPI routes, discovery modes, approval, writing, reference assembly, and integrity calculations |
+| [backend/tools/search_tools.py](backend/tools/search_tools.py) | Tavily and Apify requests, blocked domains, search registries, and sentence extraction |
+| [backend/crew.py](backend/crew.py) | Sequential research tasks and the separate post-approval writing task |
+| [backend/agents/crew_agents.py](backend/agents/crew_agents.py) and [backend/tasks/crew_tasks.py](backend/tasks/crew_tasks.py) | Model settings, tool access, task dependencies, and prompts loaded from `backend/config/` |
+| [backend/database_async.py](backend/database_async.py) and [backend/models.py](backend/models.py) | Database tables and API schemas |
+| [backend/pdf_exporter.py](backend/pdf_exporter.py) and [frontend/app.py](frontend/app.py) | PDF layout and the interactive review dashboard |
+
+### 5.2 Interpreting integrity metrics
+
+The session detail endpoint computes `integrity_metrics` from the saved report and approved source rows. The calculation uses Python and requires no additional model call.
+
+| Metric | Calculation | Interpretation |
+|---|---|---|
+| Body Word Count | Remove URLs and split the text before References on whitespace. | Headings, table cells, and citation markers may contribute to the count. |
+| Citation Coverage | Divide the number of detected level-two or level-three body sections containing a numbered citation by the total detected sections. | A 4/4 result gives 100% even if a required fifth section is missing. |
+| Verified Sources | Count approved URLs beginning with `http` after excluding the placeholder. | This measures eligible URL rows. Source quality requires separate review. |
+| Grounding Check | Require at least one eligible URL and zero distinct citation numbers outside the allowed range. | The API returns `PASS` or `WARNING`. The dashboard displays the warning as `CHECK`. |
+
+For example, if a report has three eligible sources, a citation to `[4]` triggers a warning. A citation to `[2]` passes the range test even if the second source discusses a different subject. A reviewer must compare each claim with its source to establish factual support.
+
+### 5.3 Reproducing a review
+
+Follow the [installation and startup instructions](README.md#quick-start). Record the topic, model, research mode, approved URLs, and special instructions for each run. Compare the five requested headings with the dashboard's section count. Inspect the comparison table against the source material and test the numbered links in the exported PDF. Record new runs separately so the original evaluation remains comparable.
 
 ## 6. Results & Ablation Evaluation
+
+**Original v1.0 evaluation.** The results and fix descriptions below retain the wording, snippet limits, and scores of the original study. Sections 4 and 5 describe the subsequent implementation.
 
 Three audited sessions document the verified progression of the three hardening fixes. Each session was read end-to-end and scored against the same criteria (reference authenticity, factual grounding, table integrity, citation coverage, word count, formatting).
 
@@ -111,19 +125,23 @@ Three audited sessions document the verified progression of the three hardening 
 2. **250-char snippet grounding** (Tavily compact snippet stored + passed in `sources_str` under ~2,000 chars): Writer metrics now trace to retrieved text → Session 4 metrics verified against snippets.
 3. **Prompt hardening** (`report_writing.yaml`): (a) duplicate `{approved_sources}` replaced with "the approved sources above" (TPM headroom); (b) every Challenges paragraph must anchor to a source → Session 5 Challenges fully cited; (c) populateable-table rule → Session 5 table fully populated, zero empty columns.
 
-### 6.1 Security Practices
-Secrets are managed via `.env` (gitignored, excluded from the Docker build context); the database is shielded from the frontend behind the FastAPI REST layer; the whitelist prevents unapproved external URLs from entering the report graph.
+### 6.1 Data handling and limitations
+
+The project excludes `.env` from Git and the Docker build context. Compose mounts the project directory into both services at runtime. FastAPI serves the report from SQLite, while the frontend reads BibTeX files from shared storage.
+
+The search registries and reload exclusions live in backend process memory. Concurrent investigations can share this state, and a restart clears it. The writer looks up excerpts in the registry, so an approval after a restart can supply less evidence than the original search collected. A short excerpt can also omit qualifications from the full article.
 
 ### 6.2 Future Scope
-- **Direct PDF/ArXiv ingestion** beyond web snippets for scholarly depth.
-- **Semantic caching** of search/extract results to relieve free-tier TPM/TPD ceilings.
-- **Claim-level fact-checking** against knowledge graphs (e.g., Wikidata).
-- **Vector memory** (ChromaDB) for cross-session retrieval; **Kubernetes/Postgres** for enterprise scaling.
 
----
+- Store retrieved excerpts and exclusions per session so that approvals survive backend restarts with the same evidence.
+- Compare each claim with the cited passage and flag unsupported numbers for human review.
+- Add direct PDF and arXiv ingestion for studies whose methods and tables require full-text access.
+- Evaluate both discovery modes on the same topics, recording retrieval quality, model usage, latency, and citation coverage.
 
 ## 7. Conclusion
 
-The Autonomous Research Assistant Crew (v1.0, frozen) provides a citation-grounded platform for academic literature review. By decoupling search, verification, and writing; forcing all output through a Human-in-the-Loop gate with credibility auditing, Reload exclusion, and Special Instructions; whitelisting only Tavily-returned URLs; grounding the Writer in retrieved snippets; and deterministically rebuilding IEEE References plus BibTeX export, the system eliminates the failure modes documented in the Session 3 baseline. The ablation progression (4/10 → 7.5/10 → 8.5/10) demonstrates that each engineering fix produced a measurable, auditable improvement — the system refuses to hallucinate, and the session artifacts prove it. The build is declared **ready to freeze for B.Tech evaluation**.
+The original evaluation recorded a rise from approximately 4/10 in Session 3 to 7.5/10 in Session 4 and 8.5/10 in Session 5. Session 5 cited all five body sections and contained 914 body words. That result predates the current 1,050-word prompt minimum.
+
+The current system gives reviewers a choice of discovery workflows, a source approval step, and three export formats. Its automated checks identify out-of-range citations and gaps in section coverage. Evaluating the accuracy of individual claims still requires reading the cited evidence.
 
 *Report generated for B.Tech Major Project evaluation — 2026.*
