@@ -1,6 +1,6 @@
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker, declarative_base
-from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey
+from sqlalchemy import JSON, Column, Integer, String, Text, DateTime, ForeignKey
 from datetime import datetime
 import os
 
@@ -22,6 +22,7 @@ class ResearchSession(Base):
     completed_at = Column(DateTime, nullable=True)
     special_instructions = Column(Text, nullable=True)
     final_report = Column(Text, nullable=True)
+    claim_verification = Column(JSON, nullable=True)
 
 class Source(Base):
     __tablename__ = "sources"
@@ -56,3 +57,7 @@ async def init_db():
             await conn.execute(text("ALTER TABLE sessions ADD COLUMN final_report TEXT"))
         except Exception:
             pass  # Column already exists
+
+        columns = await conn.execute(text("PRAGMA table_info(sessions)"))
+        if "claim_verification" not in {row[1] for row in columns}:
+            await conn.execute(text("ALTER TABLE sessions ADD COLUMN claim_verification JSON"))

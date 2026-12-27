@@ -7,6 +7,8 @@ class SessionCreate(BaseModel):
     special_instructions: Optional[str] = None
 
 class SourceResponse(BaseModel):
+    authority_tier: str
+    target_sources: int
     id: int
     title: str
     url: str
@@ -28,4 +30,5 @@ class SessionStatus(BaseModel):
     completed_at: Optional[datetime] = None
     special_instructions: Optional[str] = None
     final_report: Optional[str] = None
+    claim_verification: Optional[Dict[str, Any]] = None
     integrity_metrics: Optional[Dict[str, Any]] = None

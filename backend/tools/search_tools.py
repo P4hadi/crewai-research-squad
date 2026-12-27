@@ -19,12 +19,44 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # Default low-authority domain blocklist to keep reports strictly professional
-DEFAULT_BLOCKED_DOMAINS = {
+LAST_RESORT_DOMAINS = {
+    "currentaffairspulse.com", "superkalam.com", "lukmaanias.com", "drishtiias.com",
+    "visionias.in", "insightsonindia.com", "byjus.com", "testbook.com", "substack.com",
+}
+DEFAULT_BLOCKED_DOMAINS = LAST_RESORT_DOMAINS | {
     "instagram.com", "facebook.com", "tiktok.com", "pinterest.com",
     "quora.com", "x.com", "twitter.com", "reddit.com", "youtube.com",
     "medium.com", "blogspot.com", "wordpress.com", "swiftorial.com",
     "geeksforgeeks.org", "tutorialspoint.com"
 }
+
+INSTITUTIONAL_DOMAINS = {
+    "gov", "gov.in", "pib.gov.in", "nic.in", "gov.uk", "gov.au", "edu", "ac.in", "europa.eu", "isas.nus.edu.sg", "worldbank.org",
+    "imf.org", "oecd.org", "unesco.org", "brookings.edu", "nasscom.in",
+}
+RESEARCH_DOMAINS = {
+    "ieee.org", "nature.com", "arxiv.org", "sciencedirect.com", "weforum.org",
+    "mckinsey.com", "acm.org", "springer.com",
+}
+
+
+def matches_domain(host: str, domains: set[str]) -> bool:
+    return any(host == d or host.endswith("." + d) for d in domains)
+
+
+def authority_rank(url: str) -> int:
+    host = (urlsplit(url).hostname or "").rstrip(".")
+    if matches_domain(host, INSTITUTIONAL_DOMAINS):
+        return 1
+    if matches_domain(host, RESEARCH_DOMAINS):
+        return 2
+    return 3
+
+
+def authority_tier(url: str) -> str:
+    return {1: "Tier 1: Institutional", 2: "Tier 2: Trade/Research",
+            3: "Tier 3: Secondary"}[authority_rank(url)]
+
 
 WRITER_SNIPPET_CHARS = 1000
 
@@ -101,7 +133,7 @@ def clear_verified_sources():
     VERIFIED_SEARCH_SOURCES.clear()
     VERIFIED_SEARCH_URLS.clear()
 
-def search_tavily_results(query: str) -> list[dict[str, str]]:
+def search_tavily_results(query: str, *, last_resort: bool = False) -> list[dict[str, str]]:
     """Return structured results so ranking sees every URL before tool truncation."""
     api_key = os.getenv("TAVILY_API_KEY")
     if not api_key:
@@ -115,8 +147,8 @@ def search_tavily_results(query: str) -> list[dict[str, str]]:
         "max_results": 10,
         "include_answer": False
     }
-    # Always include the low-authority blocklist, plus any user-excluded domains
-    excluded_domains = set(DEFAULT_BLOCKED_DOMAINS) | set(EXCLUDED_SEARCH_DOMAINS)
+    blocked = DEFAULT_BLOCKED_DOMAINS - LAST_RESORT_DOMAINS if last_resort else DEFAULT_BLOCKED_DOMAINS
+    excluded_domains = blocked | EXCLUDED_SEARCH_DOMAINS
     if excluded_domains:
         payload["exclude_domains"] = sorted(excluded_domains)
 
@@ -140,10 +172,10 @@ def search_tavily_results(query: str) -> list[dict[str, str]]:
             parsed = urlsplit(source_url)
         except ValueError:
             continue
-        domain = (parsed.hostname or "").removeprefix("www.")
+        domain = (parsed.hostname or "").rstrip(".").removeprefix("www.")
         if parsed.scheme not in ("https", "http") or not domain or source_url in EXCLUDED_SEARCH_URLS:
             continue
-        if any(domain == d or domain.endswith("." + d) for d in excluded_domains):
+        if matches_domain(domain, excluded_domains):
             continue
         title = str(item.get("title") or "Verified Source").strip()
         snippet = extract_key_sentences(str(item.get("content") or ""), query, max_chars=WRITER_SNIPPET_CHARS)
