@@ -44,8 +44,8 @@ def sanitize_text(text: str) -> str:
 
 
 def generate_report_pdf(topic: str, markdown_content: str, metrics: dict) -> bytes:
-    # metrics arg kept for signature compatibility but ignored in PDF per request
     pdf = AcademicReportPDF(topic=topic)
+    pdf.set_subject("Semantic claim verification: " + metrics.get("review_status", "review_unavailable"))
     pdf.set_margins(15, 15, 15)
 
     # Main Title (First Page Only)

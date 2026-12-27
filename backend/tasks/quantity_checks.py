@@ -1,0 +1,200 @@
+"""Offline checks for quantities in individually cited sentences and Markdown rows."""
+from dataclasses import dataclass
+from decimal import Decimal
+import re
+
+_CITE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
+_END = re.compile(r"(?<!\bRs\.)(?<!\bDr\.)(?<!\be\.g\.)(?<=[.!?])\s+(?!\[\d)")
+_SCALE = {"thousand": 1000, "k": 1000, "lakh": 10**5, "million": 10**6,
+          "m": 10**6, "crore": 10**7, "billion": 10**9, "b": 10**9,
+          "trillion": 10**12, "t": 10**12, "lakh crore": 10**12}
+_NUMBER = re.compile(
+    r"(?<!\w)(?<!\d\.)(?:(?P<currency>\$|\u20b9|USD|INR|Rs\.?|rupees?)\s*)?"
+    r"(?P<number>\d{1,2}\.\d{2},\d{3}|\d+(?:,\d{2,3})*(?:\.\d+)?)"
+    r"(?:[ -]?(?P<scale>lakh crore|thousand|million|billion|trillion|lakh|crore|[kmbt])s?\b)?"
+    r"(?:\s*\+?\s*(?P<unit>%|percent(?:age)?\b|per cent\b|GW|TWh|MW|GWh|"
+    r"GPU[ -]?hours?\b|GPUs?\b|chips?\b|parameters?\b|rupees?\b|USD\b|INR\b))?", re.I)
+_FUTURE = re.compile(r"\b(?:expect\w*|forecast\w*|projected|projecting|targets?|targeted|targeting|"
+                     r"planned|plans?|aims?|anticipated|estimated to|will|would|could|by end|proposed|proposes|scheduled)\b", re.I)
+_REAL = re.compile(r"\b(?:completed|achieved|deployed|spent|delivered|installed|produced|assembled|"
+                   r"tested|reached|reaching|realized|actual|operational|recorded|observed|launched)\b", re.I)
+_MONTH = re.compile(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b(?=\s+(?:\d{1,2}(?:st|nd|rd|th)?,?\s+)?(?:19|20)\d{2})", re.I)
+
+
+@dataclass(frozen=True)
+class Measure:
+    raw: str
+    value: Decimal
+    scale: int
+    unit: str
+    context: str
+    position: int
+
+    @property
+    def total(self):
+        return self.value * self.scale
+
+
+def _measures(text):
+    cleaned = _CITE.sub(lambda m: " " * len(m[0]), text)
+    # Suppress day/month components as separate measurements, retaining the year.
+    cleaned = _ISO.sub(lambda m: m["year"] + " " * (len(m[0]) - 4), cleaned)
+    day_positions = {m.start(part) for m in _DAY.finditer(cleaned)
+                     for part in ("before", "after") if m[part]}
+    for match in _NUMBER.finditer(cleaned):
+        if match.start() in day_positions:
+            continue
+        currency, digits, scale, unit = (s.lower() if s else "" for s in match.groups())
+        if re.fullmatch(r"\d{1,2}\.\d{2},\d{3}", digits):
+            # Keep the entire malformed amount for the reviewer.
+            yield Measure(match[0].strip(), Decimal(digits.replace(",", "").replace(".", "")), 1, "malformed", text, match.start())
+            continue
+        value = Decimal(digits.replace(",", ""))
+        if currency or unit in {"usd", "inr", "rupee", "rupees"}:
+            unit = "USD" if (currency or unit) in {"$", "usd"} else "INR"
+        elif unit.startswith(("per", "%")):
+            unit = "%"
+        elif unit.startswith("gpu"):
+            unit = "GPU-hours" if "hour" in unit else "GPUs"
+        elif not scale and not unit and re.fullmatch(r"(19|20)\d{2}", digits):
+            unit = "year"
+        elif unit in ("chips", "parameters"):
+            unit = unit[:-1]
+        yield Measure(match[0].strip(), value, _SCALE.get(scale, 1), unit, text, match.start())
+
+
+def _clause(q):
+    # Do not transfer a later target to a measured value earlier in a sentence.
+    before, after = q.context[:q.position], q.context[q.position:]
+    boundary = r";| [\u2014\u2013] |,\s+(?:which|introducing)|\s+\|\s+|,\s+(?:with|while|alongside|but|though|accessible)|\band (?:introduced|announced|plans?|expects?)\b"
+    left = re.split(boundary, before, flags=re.I)[-1]
+    # "from a target to the observed figure" describes a transition.
+    left = re.sub(r"(?i)from .{0,45}\btargets? to ", "", left)
+    return left + re.split(boundary, after, flags=re.I)[0]
+
+
+def _status_issue(claim, source):
+    if _FUTURE.search(claim) or re.search(
+            r"\b(?:commitments?|projections?|unconfirmed|not|never|lacked formal confirmation)\b", claim, re.I):
+        return False
+    if _FUTURE.search(source):
+        return bool(_REAL.search(claim) or "|" in claim)
+    return bool(
+        re.search(r"\b(?:approved|sanctioned|allocated|budgeted|outlay)\b", source, re.I)
+        and re.search(r"\b(?:spent|expenditure|disbursed|paid|spent on)\b", claim, re.I)
+        or re.search(r"\b(?:listed|empanelled|empaneled|registered (?:units|devices|chips)|committed)\b", source, re.I)
+        and re.search(r"\b(?:deployed|deployments|operational|installed|activated)\b", claim, re.I)
+    )
+
+
+def _compare(q, candidates):
+    # Compare the union of cited excerpts. Do not reject one citation just
+    # because a different citation in the same sentence carries the number.
+    if q.unit == "malformed":
+        for pair in candidates:
+            if pair[1].scale > 1 and pair[1].value == q.value:
+                return "value", pair, "Mixed decimal and digit grouping separators"
+        return None
+    same = [(i, v) for i, v in candidates if v.total == q.total and
+            (v.unit == q.unit or not q.unit or not v.unit)]
+    if same:
+        if q.unit == "year":
+            return None
+        listing = re.search(r"\b(?:listed|empanelled|empaneled|registered)\b", _clause(q), re.I)
+        realized = re.search(r"\b(?:actual deployments?|actually deployed)\b", q.context, re.I)
+        if listing and realized and not re.search(r"\b(?:not|unconfirmed|no)\b", q.context, re.I):
+            return "status", same[0], "Listed inventory is not proof of deployment"
+        if all(_status_issue(_clause(q), _clause(v)) for _, v in same):
+            return "status", same[0], "Check forecast, approval or listing versus realized outcome"
+        return None
+    if q.unit == "year":
+        years = [pair for pair in candidates if pair[1].unit == "year"]
+        if years:
+            return "date", years[0], "Measurement year differs"
+        return None
+    for pair in candidates:
+        v = pair[1]
+        if v.value == q.value and q.scale != v.scale and (v.unit == q.unit or not v.unit or not q.unit):
+            return "scale", pair, "Magnitude multiplier differs"
+    for pair in candidates:
+        v = pair[1]
+        if v.total == q.total and v.unit and q.unit and v.unit != "year" and q.unit != v.unit:
+            return "unit", pair, "Measurement unit differs"
+    matching = [pair for pair in candidates if pair[1].unit == q.unit
+                and (q.unit or pair[1].scale > 1 or q.scale == 1)]
+    if matching and (q.unit or q.scale > 1 or len(matching) == 1):
+        nearest = min(matching, key=lambda pair: abs(pair[1].total - q.total))
+        return "value", nearest, "Value absent from cited measurements"
+    if q.unit and not matching:
+        explicit = [pair for pair in candidates if pair[1].unit and pair[1].unit != "year"]
+        if len(explicit) == 1:
+            return "unit", explicit[0], "No matching unit in cited measurements"
+    return None
+
+
+_ISO = re.compile(r"\b(?P<year>(?:19|20)\d{2})[-/](?P<month>0?[1-9]|1[0-2])[-/](?P<day>\d{1,2})\b")
+_DAY = re.compile(
+    r"\b(?:(?P<before>\d{1,2})(?:st|nd|rd|th)?\s+)?"
+    r"(?P<month>jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
+    r"(?:\s+(?P<after>\d{1,2})(?:st|nd|rd|th)?)?,?\s+(?P<year>(?:19|20)\d{2})\b", re.I)
+
+
+def _dates(text):
+    for match in _ISO.finditer(text):
+        month = "jan feb mar apr may jun jul aug sep oct nov dec".split()[int(match["month"]) - 1]
+        yield (month, int(match["day"]), match["year"]), match[0]
+    for match in _DAY.finditer(text):
+        day = match["before"] or match["after"]
+        if day:
+            yield (match["month"].lower(), int(day), match["year"]), match[0]
+
+
+def quantity_flags(body: str, evidence: dict) -> list[dict]:
+    """Flag possible discrepancies. No provider, filesystem or model dependencies."""
+    passages = {i: [part for part in _END.split(row["excerpt"]) if part.strip()]
+                for i, row in evidence.items()}
+    numbers = {i: [v for part in parts for v in _measures(part)] for i, parts in passages.items()}
+    flags = []
+    for line in body.splitlines():
+        if re.match(r"^#{1,3}\s+References\b", line, re.I):
+            break
+        if line.startswith("#"):
+            continue
+        sentences = [line] if line.lstrip().startswith("|") else _END.split(line)
+        for sentence in sentences:
+            ids = sorted({int(n) for group in _CITE.findall(sentence) for n in group.split(",")} & evidence.keys())
+            if not ids:
+                continue
+            candidates = [(i, v) for i in ids for v in numbers[i]]
+            seen = set()
+
+            def flag(kind, source, excerpt, issue):
+                if (kind, source, issue) not in seen:
+                    flags.append(dict(sentence=sentence.strip(), cited_source=source,
+                                      evidence_excerpt=excerpt, issue=issue, check_type=kind))
+                    seen.add((kind, source, issue))
+
+            for q in _measures(sentence):
+                problem = _compare(q, candidates)
+                if problem:
+                    kind, (i, v), reason = problem
+                    flag(kind, i, v.context, f"{reason}: draft {q.raw}, excerpt {v.raw}.")
+            # Also cover qualitative quantities such as "tens of millions".
+            for phrase in re.findall(r"\b(?:tens|hundreds|thousands) of (?:millions|billions)\b", sentence, re.I):
+                matches = [(i, part) for i in ids for part in passages[i] if phrase.lower() in part.lower()]
+                if matches and all(_status_issue(sentence, part) for _, part in matches):
+                    i, part = matches[0]
+                    flag("status", i, part, f"Check forecast presented as observed output: {phrase}.")
+            dates = [(i, key, raw) for i in ids for key, raw in _dates(evidence[i]["excerpt"])]
+            for key, raw in _dates(sentence):
+                related = [(i, date) for i, date, _ in dates if date[2] == key[2]]
+                if related and not any(date == key for _, date in related):
+                    i = related[0][0]
+                    flag("date", i, evidence[i]["excerpt"], f"Check date {raw} against the cited dates.")
+            months = {m.lower() for i in ids for m in _MONTH.findall(evidence[i]["excerpt"])}
+            month_text = _DAY.sub(lambda m: "" if m["before"] or m["after"] else m[0], sentence)
+            for month in _MONTH.findall(month_text):
+                if months and month.lower() not in months:
+                    i = next(i for i in ids if _MONTH.search(evidence[i]["excerpt"]))
+                    flag("date", i, evidence[i]["excerpt"], f"Check month {month} against the cited dates.")
+    return flags
