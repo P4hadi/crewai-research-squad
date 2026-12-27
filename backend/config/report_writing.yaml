@@ -24,7 +24,12 @@ report_writing_task:
     Start with a compact Markdown comparison table. Use leading and trailing pipes,
     a header, a separator, and at least two supported data rows. The LAST column must
     be named Source. Put a numbered citation in EVERY data row's Source cell.
-    Use columns Dimension | Measured outcome | Scope and status | Source. Keep row
+    Use columns Dimension | Measured outcome | Scope and status | Source.
+    Select only observed results for this table. Discuss forecasts and targets in
+    prose with their dates and qualifiers. For comparisons use the same endpoint
+    and population on both sides. If endpoints differ, explain why a direct
+    comparison would mislead. Keep the unit and denominator in the outcome cell.
+    Keep row
     labels in Dimension. In Measured outcome give a number and unit or a specific
     comparative result. Put the site, date, intervention stage and caveats in Scope
     and status. Omit rows without evidence. Do not place placeholder text in cells.
