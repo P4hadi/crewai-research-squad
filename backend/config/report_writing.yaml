@@ -6,7 +6,7 @@ report_writing_task:
 
     Requested emphasis: {special_instructions}
 
-    Write 1,200–1,500 words of substantive prose. Aim for 1,380 words across 12 paragraphs.
+    Write 1,200–1,500 words of substantive prose. Aim for 1,300 words across 12 paragraphs. On revision, remove repetition first and keep the evidence.
     Exclude headings, table cells, citation markers and references from your count.
     Use these exact headings, in order, with blank lines between paragraphs. Do not print
     instructions, word counts, subheadings, a preamble or Markdown fences.
@@ -17,7 +17,7 @@ report_writing_task:
     implications. Include one or two inline numbered citations.
 
     ## Key Technical Trends & Empirical Findings
-    Three analytical paragraphs of about 130 words each (350–420 words total).
+    Three analytical paragraphs of about 115 words each (350–420 words total).
     Compare the evidence, the measurement periods and what the findings establish.
 
     ## Deep Architecture Analysis & Comparative Overview
@@ -28,7 +28,7 @@ report_writing_task:
     labels in Dimension. In Measured outcome give a number and unit or a specific
     comparative result. Put the site, date, intervention stage and caveats in Scope
     and status. Omit rows without evidence. Do not place placeholder text in cells.
-    BELOW the table, write three analytical paragraphs of about 120 words each
+    BELOW the table, write three analytical paragraphs of about 110 words each
     (320–400 words total, two or three paragraphs). Cite [n] independently in EVERY
     paragraph below the table. A citation in a table never substitutes for prose citations.
     Explain how the systems or mechanisms differ and why the comparison matters.
