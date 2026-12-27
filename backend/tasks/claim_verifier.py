@@ -166,11 +166,17 @@ def local_flags(body: str, evidence: dict) -> list[dict]:
 
 
 def _review(body: str, evidence: dict) -> Review:
-    model = research_model() if os.getenv("GROQ_API_KEY", "").strip() else LITE_MODEL
     payload = {"report": body, "sources": evidence}
     warnings = local_flags(body, evidence)
     if warnings:
         payload["checks"] = [{"sentence": flag["sentence"], "issue": flag["issue"]} for flag in warnings]
+    # A full paper plus approved evidence can consume a small planner's entire
+    # request budget. Keep the excerpts intact and route large reviews directly.
+    model = research_model()
+    if os.getenv("GEMINI_API_KEY", "").strip() and (
+        not os.getenv("GROQ_API_KEY", "").strip() or len(json.dumps(payload, ensure_ascii=False)) > 16000
+    ):
+        model = LITE_MODEL
     review = Review.model_validate_json(_ask(model, REVIEW_PROMPT, payload))
     for claim in review.material_errors:
         source = evidence[claim.cited_source]

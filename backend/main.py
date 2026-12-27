@@ -372,7 +372,10 @@ def _run_planner(topic: str) -> str:
     """Request five search queries in one planning call."""
     prompt = (
         f"Generate exactly 5 concise, distinct web search queries for the research topic: '{topic}'.\n"
-        "Cover primary studies, official data, technical comparisons, implementation and limitations. Return ONLY a JSON array of 5 strings. "
+        "Split compound topics into distinct subtopics. Use two separate queries for original government "
+        "statistics and official releases, one for an original study reporting measured outcomes, "
+        "one for independent comparative evidence and one for implementation limitations. "
+        "Prefer short queries with a single evidence need each. Return ONLY a JSON array of 5 strings. "
         "No prose, no markdown fences."
     )
     try:
