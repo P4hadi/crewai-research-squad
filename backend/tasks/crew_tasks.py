@@ -12,12 +12,21 @@ def load_yaml_config(file_path: Path) -> Dict[str, Any]:
         return yaml.safe_load(f)
 
 
+NUMERIC_CITATION = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
+
+
+def citation_ids(text: str) -> set[int]:
+    """Read both [1], [2] and [1, 2] as citations to the same sources."""
+    return {int(number) for group in NUMERIC_CITATION.findall(text) for number in group.split(",")}
+
+
 def prose_word_count(text: str) -> int:
     """Count prose separately from Markdown structure and numeric citations."""
     body = re.split(r"(?im)^#{2,3}\s+References\b", text, maxsplit=1)[0]
     prose = "\n".join(line for line in body.splitlines() if not line.lstrip().startswith(("#", "|")))
-    prose = re.sub(r"https?://\S+|\[\d+\]", "", prose)
-    return len(re.findall(r"\b\w+(?:[.’'-]\w+)*\b", prose))
+    prose = re.sub(r"https?://\S+", "", prose)
+    prose = NUMERIC_CITATION.sub(" ", prose)
+    return len(re.findall(r"\b\w+(?:[.â€™'-]\w+)*\b", prose))
 
 
 REPORT_SECTIONS = (
@@ -40,11 +49,10 @@ def report_guardrail(output, source_count: int | None = None) -> tuple[bool, Any
         issues.append(f"Found {count} prose words. Aim for 1,380 excluding headings, table and citations.")
     if tuple(headings) != REPORT_SECTIONS or not text.startswith("# "):
         issues.append("Use the five requested ## headings and stop before References.")
-    citation = re.compile(r"\[[1-9]\d*\]")
     if source_count is not None:
         approved = set(range(1, source_count + 1))
         body = re.split(r"(?im)^#{2,3}\s+References\b", text, maxsplit=1)[0]
-        cited = {int(n) for n in re.findall(r"\[(\d+)\]", body) if n}
+        cited = citation_ids(body)
         if approved - cited:
             issues.append(f"Support relevant body claims with missing sources {sorted(approved - cited)}.")
         if cited - approved:
@@ -55,13 +63,13 @@ def report_guardrail(output, source_count: int | None = None) -> tuple[bool, Any
                     if line.strip().startswith("|")]
             if len(rows) < 4 or rows[0][-1].strip().lower() != "source":
                 issues.append("Include a comparison table with a final Source column and two or more data rows.")
-            elif any(not citation.search(row[-1]) for row in rows[2:]):
+            elif any(not citation_ids(row[-1]) for row in rows[2:]):
                 issues.append("Cite the Source cell of each comparison row.")
             section = section.rsplit("|", 1)[-1]
         paragraphs = [p for p in re.split(r"\n\s*\n", section.strip()) if p.strip()]
         if heading == REPORT_SECTIONS[2] and len(paragraphs) not in (2, 3):
             issues.append("Write two or three analytical paragraphs below the comparison table.")
-        if not paragraphs or any(not citation.search(p) for p in paragraphs):
+        if not paragraphs or any(not citation_ids(p) for p in paragraphs):
             issues.append(f"Add approved numeric citations to every prose paragraph in {heading}.")
     if issues:
         return False, "Revise the whole paper. " + " ".join(issues)

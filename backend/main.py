@@ -38,7 +38,7 @@ from backend.tools.search_tools import (
 )
 from datetime import datetime, timezone
 from .models import SessionCreate, SourceResponse, SourceApprove, SessionStatus
-from .tasks.crew_tasks import prose_word_count
+from .tasks.crew_tasks import citation_ids, prose_word_count
 from .crew import HierarchicalResearchCrew
 from .agents.crew_agents import get_research_llm, log_provider_split
 from pathlib import Path
@@ -98,7 +98,7 @@ def compute_integrity_metrics(final_report: str | None, approved_sources: list) 
         if re.match(r'#{2,3}\s*References\b', heading, flags=re.IGNORECASE):
             continue
         total_sections += 1
-        if re.search(r'\[\d+\]', chunk):
+        if citation_ids(chunk):
             sections_cited += 1
     citation_coverage_pct = round((sections_cited / total_sections * 100), 1) if total_sections else 0.0
 
@@ -113,7 +113,7 @@ def compute_integrity_metrics(final_report: str | None, approved_sources: list) 
 
     # Ungrounded = distinct [n] numbers cited in the body with no approved source behind them
     approved_numbers = set(range(1, verified_sources_count + 1))
-    cited_numbers = {int(n) for n in re.findall(r'\[(\d+)\]', body)}
+    cited_numbers = citation_ids(body)
     ungrounded_citations = len(cited_numbers - approved_numbers)
 
     grounding_status = "PASS" if (ungrounded_citations == 0 and verified_sources_count > 0) else "WARNING"
