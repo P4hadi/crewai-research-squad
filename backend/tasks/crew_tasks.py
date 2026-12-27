@@ -49,6 +49,11 @@ def missing_outcome(cell: str) -> bool:
     cell = NUMERIC_CITATION.sub("", cell).strip()
     cell = re.sub(r"\b(?:19|20)\d{2}\b", "", cell)
     cell = re.sub(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*\s+\d{1,2}\b", "", cell, flags=re.I)
+    # Quantities can count devices, organizations or projects. Dates, sample
+    # windows and locations alone do not establish an outcome.
+    if re.search(r"(?i)\b\d[\d,.]*\+?\s+(?!to\b|in\b|at\b|of\b|and\b|sites?\b|locations?\b|"
+                 r"months?\b|years?\b|districts?\b|states?\b|cities\b|weeks?\b)[a-z]{2,}\b", cell):
+        return False
     return not re.search(
         r"(?i)%|\b(?:USD|INR|EUR|GBP)\s*\d|[$\u20b9]|\d+(?:\.\d+)?\s*(?:ms|seconds?|hours?|days?|patients?|cases?|samples?|crores?|million|billion)\b|"
         r"\b(?:increas\w*|decreas\w*|better|worse|higher|lower|outperform\w*|improv\w*|"
@@ -93,7 +98,8 @@ def report_guardrail(output, source_count: int | None = None) -> tuple[bool, Any
                 for col, label in enumerate(rows[0]):
                     if re.search(r"(?i)\b(?:metrics?|outcomes?|results?)\b", label):
                         if any(col >= len(row) or missing_outcome(row[col]) for row in rows[2:]):
-                            issues.append("Give a measured outcome in every metric cell, beyond dates and locations.")
+                            issues.append("Give a measured outcome with units or a comparative finding in each outcome cell. "
+                                          "Move dates and places to Scope and labels to Dimension.")
                             break
             section = section.rsplit("|", 1)[-1]
         paragraphs = [p for p in re.split(r"\n\s*\n", section.strip()) if p.strip()]

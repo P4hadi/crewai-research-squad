@@ -24,7 +24,10 @@ report_writing_task:
     Start with a compact Markdown comparison table. Use leading and trailing pipes,
     a header, a separator, and at least two supported data rows. The LAST column must
     be named Source. Put a numbered citation in EVERY data row's Source cell.
-    Omit unsupported rows. Do not place placeholder text in cells.
+    Use columns Dimension | Measured outcome | Scope and status | Source. Keep row
+    labels in Dimension. In Measured outcome give a number and unit or a specific
+    comparative result. Put the site, date, intervention stage and caveats in Scope
+    and status. Omit rows without evidence. Do not place placeholder text in cells.
     BELOW the table, write three analytical paragraphs of about 120 words each
     (320–400 words total, two or three paragraphs). Cite [n] independently in EVERY
     paragraph below the table. A citation in a table never substitutes for prose citations.
