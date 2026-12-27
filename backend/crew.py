@@ -42,10 +42,11 @@ class HierarchicalResearchCrew:
         )
         return crew.kickoff(inputs={"topic": topic})
 
-    def run_writing_phase(self, topic: str, approved_sources: str, output_file: str, special_instructions: str | None = None) -> Any:
+    def run_writing_phase(self, topic: str, approved_sources: str, output_file: str, special_instructions: str | None = None,
+                          *, source_count: int | None = None) -> Any:
         """Runs the Writer agent using the dedicated report_writing_task from report_writing.yaml."""
         writer = self.agents_factory.writer()
-        t_report = self.tasks_factory.report_writing_task(writer, output_file)
+        t_report = self.tasks_factory.report_writing_task(writer, output_file, source_count)
 
         instructions = special_instructions if special_instructions else "None"
 

@@ -29,7 +29,7 @@ REPORT_SECTIONS = (
 )
 
 
-def report_guardrail(output) -> tuple[bool, Any]:
+def report_guardrail(output, source_count: int | None = None) -> tuple[bool, Any]:
     """Ask the writer to correct unsupported formatting before saving its draft."""
     text = output.raw.strip()
     sections = re.split(r"(?m)^## +(.+?)\s*$", text)
@@ -41,6 +41,14 @@ def report_guardrail(output) -> tuple[bool, Any]:
     if tuple(headings) != REPORT_SECTIONS or not text.startswith("# "):
         issues.append("Use the five requested ## headings and stop before References.")
     citation = re.compile(r"\[[1-9]\d*\]")
+    if source_count is not None:
+        approved = set(range(1, source_count + 1))
+        body = re.split(r"(?im)^#{2,3}\s+References\b", text, maxsplit=1)[0]
+        cited = {int(n) for n in re.findall(r"\[(\d+)\]", body) if n}
+        if approved - cited:
+            issues.append(f"Support relevant body claims with missing sources {sorted(approved - cited)}.")
+        if cited - approved:
+            issues.append(f"Remove unapproved citations {sorted(cited - approved)}.")
     for heading, section in zip(headings, sections[2::2]):
         if heading == REPORT_SECTIONS[2]:
             rows = [line.strip().strip("|").split("|") for line in section.splitlines()
@@ -117,12 +125,16 @@ class ResearchCrewTasks:
         self,
         agent: Agent,
         output_file_path: str,
+        source_count: int | None = None,
     ) -> Task:
+        def validate_report(output) -> tuple[bool, Any]:
+            return report_guardrail(output, source_count)
+
         return Task(
             description=self.report_config["report_writing_task"]["description"],
             expected_output=self.report_config["report_writing_task"]["expected_output"],
             agent=agent,
-            guardrail=report_guardrail,
+            guardrail=validate_report,
             guardrail_max_retries=2,
             output_file=output_file_path,
         )

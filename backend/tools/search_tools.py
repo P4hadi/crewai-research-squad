@@ -33,7 +33,7 @@ def extract_key_sentences(text: str, query: str, max_chars: int = WRITER_SNIPPET
     """Select high-signal sentences within the writer input budget.
 
     Splits text into sentences, scores each by query keyword overlap + presence of
-    quantitative/factual markers (digits, %, Rs, ₹, $, years 20xx), and keeps only
+    quantitative/factual markers (digits, %, Rs, â‚¹, $, years 20xx), and keeps only
     the highest-value sentences up to max_chars.
     """
     text = (text or "").strip()
@@ -58,7 +58,7 @@ def extract_key_sentences(text: str, query: str, max_chars: int = WRITER_SNIPPET
         # Quantitative/factual marker bonus (digits, symbols, years)
         if re.search(r'\d', s):
             score += 2
-        if any(sym in s for sym in ['%', '₹', 'Rs', '$', '€', 'INR', 'USD']):
+        if any(sym in s for sym in ['%', 'â‚¹', 'Rs', '$', 'â‚¬', 'INR', 'USD']):
             score += 3
         if re.search(r'20\d{2}', s):  # 20xx years
             score += 2
@@ -148,7 +148,9 @@ def search_tavily_results(query: str) -> list[dict[str, str]]:
         title = str(item.get("title") or "Verified Source").strip()
         snippet = extract_key_sentences(str(item.get("content") or ""), query, max_chars=WRITER_SNIPPET_CHARS)
         VERIFIED_SEARCH_URLS.add(source_url)
-        VERIFIED_SEARCH_SOURCES[source_url] = {"title": title, "snippet": snippet}
+        meta = {"title": title, "snippet": snippet}
+        VERIFIED_SEARCH_SOURCES[source_url] = meta
+        search_pool()[source_url] = meta
         results.append({
             "url": source_url,
             "domain": domain,
@@ -178,6 +180,17 @@ def tavily_search(query: str) -> str:
 
 
 APIFY_TIMEOUT_SECONDS = 25
+APIFY_MAX_URLS = 3
+_session_sources: ContextVar[dict | None] = ContextVar("session_sources", default=None)
+_crawl_urls: ContextVar[set | None] = ContextVar("crawl_urls", default=None)
+
+
+def search_pool():
+    """Supplement a crew dossier only with results from its own searches."""
+    pool = _session_sources.get()
+    return pool if pool is not None else VERIFIED_SEARCH_SOURCES
+
+
 # asyncio.to_thread copies the context. The shared event carries a 402 back
 # to this investigation only, including calls made by the CrewAI reader.
 _apify_blocked: ContextVar[Event | None] = ContextVar("apify_blocked", default=None)
@@ -187,9 +200,13 @@ _apify_blocked: ContextVar[Event | None] = ContextVar("apify_blocked", default=N
 def apify_session():
     blocked = Event()
     token = _apify_blocked.set(blocked)
+    pool_token = _session_sources.set({})
+    crawl_token = _crawl_urls.set(set())
     try:
         yield blocked
     finally:
+        _crawl_urls.reset(crawl_token)
+        _session_sources.reset(pool_token)
         _apify_blocked.reset(token)
 
 
@@ -199,6 +216,12 @@ def _apify_scrape(url: str) -> str:
     blocked = _apify_blocked.get()
     if not token or url not in VERIFIED_SEARCH_URLS or (blocked and blocked.is_set()):
         return ""
+
+    crawled = _crawl_urls.get()
+    if crawled is not None:
+        if url in crawled or len(crawled) >= APIFY_MAX_URLS:
+            return ""
+        crawled.add(url)
 
     try:
         response = requests.post(

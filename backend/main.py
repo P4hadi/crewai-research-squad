@@ -29,6 +29,8 @@ from backend.tools.search_tools import (
     EXCLUDED_SEARCH_URLS,
     EXCLUDED_SEARCH_DOMAINS,
     APIFY_TIMEOUT_SECONDS,
+    APIFY_MAX_URLS,
+    search_pool,
     WRITER_SNIPPET_CHARS,
     apify_session,
     enrich_snippet,
@@ -49,6 +51,7 @@ from dotenv import load_dotenv
 logger = logging.getLogger(__name__)
 
 load_dotenv()
+TARGET_SOURCES = max(1, int(os.getenv("TARGET_SOURCES", "10")))
 TOKEN_SAVER_MODE = os.getenv("TOKEN_SAVER_MODE", "true").lower() == "true"
 
 
@@ -175,8 +178,10 @@ def _clean_title(title: str, url: str) -> str:
 
 def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: set | None = None) -> list[Source]:
     excluded_urls = excluded_urls or set()
+    verified = search_pool()
     sources = []
-    if not result_str or not result_str.strip():
+    result_str = result_str or ""
+    if not result_str.strip() and (TOKEN_SAVER_MODE or not verified):
         return [
             Source(
                 session_id=session_id,
@@ -191,6 +196,8 @@ def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: se
 
     seen_domains = set()
     for block in blocks:
+        if len(sources) >= TARGET_SOURCES:
+            break
         block = block.strip()
         if not block:
             continue
@@ -202,7 +209,7 @@ def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: se
 
         # STRICT WHITELIST: only accept URLs literally returned by Tavily (recorded in VERIFIED_SEARCH_SOURCES).
         # Do NOT allow arbitrary doi.org links that the LLM may have hallucinated.
-        if url not in VERIFIED_SEARCH_SOURCES:
+        if url not in verified:
             continue
 
         # Exclude URLs/domains rejected by a Reload Sources action
@@ -216,7 +223,7 @@ def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: se
         seen_domains.add(base)
 
         # Use verified title from source map
-        meta = VERIFIED_SEARCH_SOURCES.get(url, {})
+        meta = verified.get(url, {})
         if isinstance(meta, dict):
             title = meta.get("title", "Verified Source")
         else:
@@ -238,12 +245,13 @@ def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: se
         ))
 
     # Only supplement agent dossiers. Ranked results already include the best candidates.
-    if not TOKEN_SAVER_MODE and len(sources) < 3 and VERIFIED_SEARCH_SOURCES:
-        for v_url, v_meta in list(VERIFIED_SEARCH_SOURCES.items()):
-            if len(sources) >= 5:
+    if not TOKEN_SAVER_MODE and len(sources) < TARGET_SOURCES:
+        for v_url, v_meta in verified.items():
+            if len(sources) >= TARGET_SOURCES:
                 break
             v_base = re.sub(r'https?://', '', v_url).split('/')[0].replace('www.', '').split('#')[0]
-            if v_base in seen_domains or v_base in EXCLUDED_SEARCH_DOMAINS or v_url in EXCLUDED_SEARCH_URLS:
+            if (v_base in seen_domains or v_base in EXCLUDED_SEARCH_DOMAINS
+                    or v_url in excluded_urls or v_url in EXCLUDED_SEARCH_URLS):
                 continue
             seen_domains.add(v_base)
             if isinstance(v_meta, dict):
@@ -276,19 +284,19 @@ async def run_research_phase_task(session_id: int, topic: str):
         success = False
         try:
             if TOKEN_SAVER_MODE:
-                # ── Token-Saver Mode Phase 1: 1 Planner LLM call + deterministic Python ──────
+                # â”€â”€ Token-Saver Mode Phase 1: 1 Planner LLM call + deterministic Python â”€â”€â”€â”€â”€â”€
                 result_str = await _run_research_phase_token_saver(topic)
+                sources = parse_dossier_to_sources(session_id, result_str, excluded_urls=EXCLUDED_SEARCH_URLS)
             else:
                 crew = HierarchicalResearchCrew(Path(__file__).resolve().parent.parent)
                 with apify_session():
                     result = await asyncio.to_thread(crew.run_research_phase, topic)
-                result_str = str(result)
+                    sources = parse_dossier_to_sources(session_id, str(result), excluded_urls=EXCLUDED_SEARCH_URLS)
 
             session = await db.get(ResearchSession, session_id)
             if not session:
                 return
 
-            sources = parse_dossier_to_sources(session_id, result_str, excluded_urls=EXCLUDED_SEARCH_URLS)
             db.add_all(sources)
             await db.commit()
             success = True
@@ -358,7 +366,7 @@ async def _run_research_phase_token_saver(topic: str) -> str:
         # Factual marker presence
         if re.search(r'\d', c["snippet"]):
             score += 2
-        if any(sym in c["snippet"] for sym in ['%', '₹', 'Rs', '$', '€']):
+        if any(sym in c["snippet"] for sym in ['%', 'â‚¹', 'Rs', '$', 'â‚¬']):
             score += 3
         return score
 
@@ -368,14 +376,14 @@ async def _run_research_phase_token_saver(topic: str) -> str:
     ranked = {}
     for candidate in candidates:
         ranked.setdefault(candidate["domain"], candidate)
-        if len(ranked) == 6:
+        if len(ranked) == TARGET_SOURCES:
             break
     top_sources = list(ranked.values())
 
     if os.getenv("APIFY_API_TOKEN", "").strip():
         # Dispatch one page at a time so a 402 can prevent the next paid run.
         with apify_session() as blocked:
-            for source in top_sources[:3]:
+            for source in top_sources[:APIFY_MAX_URLS]:
                 await _enrich_source(source)
                 if blocked.is_set():
                     break
@@ -419,10 +427,10 @@ async def _enrich_source(source: dict[str, str]) -> None:
 
 
 def _run_planner(topic: str) -> str:
-    """Request three search queries in one planning call."""
+    """Request five search queries in one planning call."""
     prompt = (
-        f"Generate exactly 3 concise, high-quality web search queries for the research topic: '{topic}'.\n"
-        "Return ONLY a JSON array of 3 strings, e.g. [\"query one\", \"query two\", \"query three\"]. "
+        f"Generate exactly 5 concise, distinct web search queries for the research topic: '{topic}'.\n"
+        "Cover primary studies, official data, technical comparisons, implementation and limitations. Return ONLY a JSON array of 5 strings. "
         "No prose, no markdown fences."
     )
     try:
@@ -434,7 +442,7 @@ def _run_planner(topic: str) -> str:
 
 
 def _parse_planner_queries(raw: str, topic: str) -> list[str]:
-    """Parse planner output into up to 3 search query strings."""
+    """Parse planner output into up to five search query strings."""
     import json as _json
     queries = []
     raw = raw.strip()
@@ -456,19 +464,21 @@ def _parse_planner_queries(raw: str, topic: str) -> list[str]:
         else:
             # Last resort: split on newlines / commas
             for line in raw.replace(",", "\n").splitlines():
-                line = line.strip().strip("-• ").strip()
+                line = line.strip().strip("-â€¢ ").strip()
                 if line and len(line) > 3:
                     queries.append(line)
-    # Dedupe, cap at 3, ensure non-empty
+    # Preserve planner order and fill short or failed plans.
     seen = set()
     deduped = []
-    for q in queries:
-        if q not in seen:
-            seen.add(q)
+    fallback_queries = [
+        topic, f"{topic} official statistics", f"{topic} research studies",
+        f"{topic} comparative analysis", f"{topic} implementation challenges",
+    ]
+    for q in queries + fallback_queries:
+        if q.casefold() not in seen:
+            seen.add(q.casefold())
             deduped.append(q)
-    if not deduped:
-        deduped = [topic]
-    return deduped[:3]
+    return deduped[:5]
 
 
 async def run_writing_phase_task(session_id: int, topic: str, approved_sources_data: list, special_instructions: str | None = None):
@@ -498,7 +508,10 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
                 for s in citable_sources
             ]) or "No citable sources with real URLs were approved."
 
-            writing_output = await asyncio.to_thread(crew.run_writing_phase, topic, sources_str, output_file, special_instructions)
+            writing_output = await asyncio.to_thread(
+                crew.run_writing_phase, topic, sources_str, output_file,
+                special_instructions, source_count=len(citable_sources),
+            )
             # A revision can reuse a session ID. The previous file may still
             # exist even when CrewAI returned a new, validated draft.
             if isinstance(writing_output, str):
@@ -512,7 +525,7 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
                 content = re.sub(r'\s*```$', '', content)
                 content = content.lstrip()
 
-                # Strip out any hallucinated References section (ATX, Setext, bold, italic, or plain) — also catches empty "## References" because \s* consumes trailing whitespace/newlines
+                # Strip out any hallucinated References section (ATX, Setext, bold, italic, or plain) â€” also catches empty "## References" because \s* consumes trailing whitespace/newlines
                 clean_body = re.split(r'\n(?:\#{1,4}\s*|\*{1,2})?References(?:\*{1,2})?\s*(\n|$)', content, flags=re.IGNORECASE)[0].strip()
                 # Extra safety guard: strip any trailing bracketed reference list like "\n[1] ..." or meta note
                 clean_body = re.sub(r'\n\s*\[1\]\s+.*$', '', clean_body, flags=re.IGNORECASE | re.DOTALL).strip()
@@ -534,7 +547,7 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
 
                 final_content = clean_body + "\n" + "\n".join(ref_lines) + "\n"
 
-                # Best-effort write to output file — a failure here must NOT fail the session.
+                # Best-effort write to output file â€” a failure here must NOT fail the session.
                 try:
                     with open(output_file, "w", encoding="utf-8") as f:
                         f.write(final_content)
