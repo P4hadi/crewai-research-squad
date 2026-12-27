@@ -1,7 +1,7 @@
 planning_task:
   description: >
     Analyze the specific research topic: '{topic}'. Formulate a structured research plan comprising
-    3 to 5 core sub-topics, specific search queries focusing only on '{topic}', and evaluation criteria.
+    five distinct targeted search queries focusing only on '{topic}', and evaluation criteria.
     DISAMBIGUATION (CRITICAL): Preserve proper nouns, brand names, and compound technical terms
     exactly as written in '{topic}' as a single quoted phrase in every search query (e.g. keep
     "CrewAI" together in quotes). NEVER split a compound term into separate generic words
@@ -14,7 +14,7 @@ planning_task:
 search_task:
   description: >
     Using the research plan, execute targeted web searches on '{topic}' to gather
-    candidate authoritative URLs, technical papers, and empirical benchmark sources.
+    a pool of 20 to 30 candidates from diverse publishers. Prioritize authoritative URLs, technical papers, and empirical benchmark sources.
     Strictly focus on the topic '{topic}' and avoid disjointed topics.
     DISAMBIGUATION: Keep proper nouns, brand names, and compound technical terms together
     in quotes as one phrase (e.g. "CrewAI"). Never search the generic split words separately
