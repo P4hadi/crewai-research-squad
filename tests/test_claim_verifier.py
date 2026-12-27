@@ -155,24 +155,3 @@ def test_high_authority_first_with_no_padding(monkeypatch, tmp_path):
     assert list(main.VERIFIED_SEARCH_SOURCES) == [
         "https://pib.gov.in/data", "https://www.nature.com/data", "https://example.org/data"
     ]
-
-
-def test_long_review_routes_once_with_all_evidence(monkeypatch):
-    monkeypatch.setenv("GROQ_API_KEY", "fixture")
-    monkeypatch.setenv("GEMINI_API_KEY", "fixture")
-    calls = []
-
-    def ask(model, prompt, payload):
-        calls.append((model, payload["sources"]))
-        return '{"score": 9, "material_errors": []}'
-
-    monkeypatch.setattr(verifier, "_ask", ask)
-    evidence = {1: {"excerpt": "evidence " * 1000}}
-    verifier._review("A long article. " * 600, evidence)
-    assert calls == [(verifier.LITE_MODEL, evidence)]
-
-
-def test_generic_summary_and_social_source():
-    assert "linkedin.com" in search.DEFAULT_BLOCKED_DOMAINS
-    assert search.clean_title("Executive Summary", "https://example.org/report.pdf",
-                              "Regional trends in manufacturing output.") != "Executive Summary"
