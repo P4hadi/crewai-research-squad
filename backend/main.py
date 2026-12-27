@@ -46,7 +46,7 @@ from datetime import datetime, timezone
 from .models import SessionCreate, SourceResponse, SourceApprove, SessionStatus
 from .tasks.crew_tasks import NUMERIC_CITATION, citation_ids, prose_word_count
 from .tools.publications import curate
-from .tasks.claim_verifier import verify_and_repair
+from .tasks.claim_verifier import review_metadata, verify_and_repair
 from .crew import HierarchicalResearchCrew
 from .agents.crew_agents import get_research_llm, log_provider_split, with_model_fallback, writer_model
 from pathlib import Path
@@ -585,6 +585,9 @@ async def get_session(session_id: int, db: AsyncSession = Depends(get_db)):
     # Audit the stored report against this session's approved sources so old and new completed sessions both report metrics.
     result = await db.execute(select(Source).filter(Source.session_id == session_id))
     payload = SessionStatus.model_validate(session)
+    if session.final_report:
+        review = payload.claim_verification or {}
+        payload.claim_verification = {**review, **review_metadata(review)}
     payload.integrity_metrics = compute_integrity_metrics(
         session.final_report,
         [s for s in result.scalars().all() if s.status == "approved"],
@@ -610,6 +613,7 @@ async def export_session_pdf(session_id: int, db: AsyncSession = Depends(get_db)
     result = await db.execute(select(Source).filter(Source.session_id == session_id))
     approved = [s for s in result.scalars().all() if s.status == "approved"]
     metrics = compute_integrity_metrics(session.final_report, approved)
+    metrics.update(review_metadata(session.claim_verification))
     pdf_bytes = generate_report_pdf(session.topic, session.final_report, metrics)
     return Response(
         content=pdf_bytes,

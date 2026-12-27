@@ -1,5 +1,6 @@
 """Bounded semantic review of a validated draft against its approved snapshots."""
 
+from contextvars import ContextVar
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ import litellm
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.agents.crew_agents import research_model, with_model_fallback, writer_model
+from backend.tasks.quantity_checks import quantity_flags
 from backend.tasks.crew_tasks import citation_ids, report_guardrail
 from backend.tools.search_tools import WRITER_SNIPPET_CHARS, authority_tier
 
@@ -61,9 +63,73 @@ class Review(BaseModel):
     material_errors: list[Claim]
 
 
+# An async worker can review several sessions concurrently. Track only safe
+# request metadata in the current call context, including the last fallback.
+_request = ContextVar("review_request", default=None)
+
+
 def _ask(model: str, prompt: str, payload: dict) -> str:
     role = "Claim Verifier" if prompt == REVIEW_PROMPT else "Claim repair"
-    return with_model_fallback(role, model, lambda selected: _complete(selected, prompt, payload))
+    chars = len(prompt) + len(json.dumps(payload, ensure_ascii=False))
+
+    def call(selected):
+        meta = _request.get()
+        provider, _, name = selected.partition("/")
+        if provider not in {"gemini", "groq"}:
+            provider = "unknown"
+        safe_name = name if re.fullmatch(r"[A-Za-z0-9._/-]+", name) else "redacted"
+        if meta is not None:
+            meta.update(provider=provider, model=f"{provider}/{safe_name}",
+                        request_chars=chars, approx_input_tokens=(chars + 3) // 4)
+        try:
+            return _complete(selected, prompt, payload)
+        except Exception as exc:
+            # A successful fallback otherwise hides the initial rejection.
+            if meta is not None:
+                meta.setdefault("failed_attempts", []).append({
+                    "provider": provider, "model": meta["model"], "request_chars": chars,
+                    "approx_input_tokens": meta["approx_input_tokens"], "role": role, **_failure(exc)})
+            raise
+
+    return with_model_fallback(role, model, call)
+
+
+def _failure(exc: Exception) -> dict:
+    # Never serialize a provider message, body, headers or failed_generation.
+    status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    if not isinstance(status, (int, str)) or not re.fullmatch(r"[45]\d\d", str(status)):
+        status = None
+    body = getattr(exc, "body", None)
+    code = getattr(exc, "code", None)
+    if isinstance(body, dict):
+        error = body.get("error", body)
+        if isinstance(error, dict):
+            code = error.get("code") or code
+    allowed = {"json_validate_failed", "context_length_exceeded", "invalid_request_error",
+               "rate_limit_exceeded", "model_decommissioned", "invalid_json", "request_too_large",
+               "unsupported_parameter", "invalid_api_key", "tool_use_failed"}
+    if type(exc).__name__ == "BadRequestError" and status is None:
+        status = 400
+    http_status = int(status) if status else None
+    safe_code = code if isinstance(code, str) and code in allowed else http_status
+    return {"error_type": type(exc).__name__, "http_status": http_status, "error_code": safe_code}
+
+
+def review_metadata(review: dict | None) -> dict:
+    """Conservatively interpret legacy records and expose only export-safe fields."""
+    review = review or {}
+    status = review.get("review_status")
+    if status not in ("review_unavailable", "needs_review", "completed"):
+        status = {"passed": "completed", "needs_review": "needs_review"}.get(
+            review.get("status"), "review_unavailable")
+    if status == "completed":
+        if review.get("score") is None:
+            status = "review_unavailable"
+        elif review["score"] < 9 or review.get("flagged_claims"):
+            status = "needs_review"
+    return {"review_status": status, "score": review.get("score"),
+            "finding_count": len(review.get("flagged_claims", [])),
+            "diagnostics": review.get("diagnostics", {})}
 
 
 def _complete(model: str, prompt: str, payload: dict) -> str:
@@ -222,6 +288,10 @@ def verify_and_repair(body: str, sources: list[dict]) -> tuple[str, dict]:
     evidence = {}
     result = {"status": "unavailable", "score": None, "flagged_claims": [],
               "message": "Verification unavailable. The original draft was retained."}
+    metadata = {"provider": None, "model": None, "request_chars": 0,
+                "approx_input_tokens": 0, "error_type": None, "error_code": None, "http_status": None}
+    token = _request.set(metadata)
+    stage = "review"
     try:
         evidence = {
             i: {"url": s["url"], "tier": authority_tier(s["url"]),
@@ -229,7 +299,7 @@ def verify_and_repair(body: str, sources: list[dict]) -> tuple[str, dict]:
             for i, s in enumerate(sources, 1)
         }
         if not evidence:
-            return body, result
+            raise ValueError("No approved evidence")
         review = _review(body, evidence)
         for attempt in range(2):
             passed = review.score >= 9 and not review.material_errors
@@ -243,16 +313,28 @@ def verify_and_repair(body: str, sources: list[dict]) -> tuple[str, dict]:
                 result["message"] = "Score below 9. Reviewer supplied no sentences to revise."
                 break
             result["message"] = "Repair or recheck unavailable. Showing the original draft and its review."
+            stage = "repair"
             revised = _repair(body, review.material_errors, evidence)
+            stage = "recheck"
             review = _review(revised, evidence)
             body = revised
     except Exception as exc:
-        # Keep retrieved text, provider payloads and credentials out of logs.
-        logger.warning("Claim review stopped (%s). Keeping the last validated report.", type(exc).__name__)
+        metadata.update(_failure(exc))
+    finally:
+        _request.reset(token)
     # Warnings use the final text. They never initiate a separate model pass.
     for warning in local_flags(body, evidence):
         if not any(c["sentence"] == warning["sentence"] for c in result["flagged_claims"]):
             result["flagged_claims"].append(warning)
         if result["status"] == "passed":
             result["status"] = "needs_review"
+    for finding in quantity_flags(body, evidence):
+        result["flagged_claims"].append(finding)
+        if result["status"] == "passed":
+            result["status"] = "needs_review"
+    result["review_status"] = review_metadata(result)["review_status"]
+    metadata.update(stage=stage, review_status=result["review_status"])
+    result["diagnostics"] = metadata
+    if metadata["error_type"] or metadata.get("failed_attempts"):
+        logger.warning("Claim verification failure %s", json.dumps(metadata))
     return body, result

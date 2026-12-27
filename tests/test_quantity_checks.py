@@ -1,0 +1,148 @@
+from unittest.mock import Mock
+
+import pytest
+
+from backend.tasks.quantity_checks import quantity_flags
+from backend.tasks import claim_verifier as verifier
+
+
+def checks(draft, excerpt):
+    return quantity_flags(draft + " [1].", {1: {"excerpt": excerpt}})
+
+
+@pytest.mark.parametrize("claim,source,kind", [
+    ("The model has 106 parameters", "The model has 106B parameters.", "scale"),
+    ("The project costs 3 million", "Project costs 3 billion.", "scale"),
+    ("The project costs 7 crore", "The project costs 7 lakh.", "scale"),
+    ("The cost was $4 trillion", "The cost was $4 billion.", "scale"),
+    ("The project cost $50", "The project cost \u20b950.", "unit"),
+    ("Production was 8 TWh", "Capacity was 8 GW.", "unit"),
+    ("Performance reached 80%", "Capacity was 80 GW.", "unit"),
+    ("They deployed 90 GPUs", "They secured 90 GPU-hours.", "unit"),
+    ("Opened 2026-07-20", "Opened 2026-07-21.", "date"),
+    ("Opened on 12 June 2025", "Opened on June 13, 2025.", "date"),
+    ("Testing began in 2024", "Testing began in 2023.", "date"),
+    ("Testing began in July 2025", "Testing began in June 2025.", "date"),
+    ("The rate was 22.8%", "The rate was 21.8%.", "value"),
+    ("The team spent $5 million", "Funding of $5 million was approved.", "status"),
+    ("The team achieved 500 GPUs", "The target is 500 GPUs.", "status"),
+    ("They deployed 8 GPUs", "The register listed 8 GPUs.", "status"),
+    ("The plant completed 20 million chips", "It expects to make 20 million chips.", "status"),
+    ("The plant assembled 25 million chips", "Projected output is 25 million chips.", "status"),
+])
+def test_discrepancy(claim, source, kind):
+    result = checks(claim, source)
+    assert len(result) == 1
+    assert result[0]["check_type"] == kind
+    assert result[0]["sentence"] == claim + " [1]."
+    assert result[0]["cited_source"] == 1 and result[0]["evidence_excerpt"] == source
+
+
+def test_equivalent_units_citations_and_references():
+    evidence = {1: {"excerpt": "Projected 1 billion chips in 2027."},
+                2: {"excerpt": "Delivered 100 crore chips in 2027."}}
+    assert not quantity_flags("Delivered 1,000 million chips in 2027 [1, 2].", evidence)
+    assert not quantity_flags("Projected 1 billion chips by 2027 [1].", evidence)
+    assert not quantity_flags("## References\n1. Title 2020 [2]", evidence)
+    findings = quantity_flags("Delivered 1 billion chips [1]. Measured 1 billion chips [2].", evidence)
+    assert len(findings) == 1 and findings[0]["sentence"] == "Delivered 1 billion chips [1]."
+
+
+def test_table_forecast():
+    row = "| Products | Tens of millions of chips tested | 2026 | [1] |"
+    found = quantity_flags(row, {1: {"excerpt": "We expect tens of millions of chips in 2026."}})
+    assert found[0]["check_type"] == "status" and found[0]["sentence"] == row
+
+
+def test_bad_request_metadata_and_redaction(monkeypatch, caplog):
+    class BadRequestError(Exception):
+        status_code = 400
+        body = {"error": {"code": "json_validate_failed", "failed_generation": "private draft"}}
+
+    monkeypatch.setenv("GROQ_API_KEY", "fake-secret")
+    monkeypatch.setenv("PLANNER_MODEL", "groq/test-model")
+    complete = Mock(side_effect=BadRequestError("private draft fake-secret"))
+    monkeypatch.setattr(verifier.litellm, "completion", complete)
+    draft = "private draft spent $10 million [1]."
+    body, review = verifier.verify_and_repair(draft, [{"url": "https://example.org", "snippet": "Approved $10 million."}])
+    assert body == draft and complete.call_count == 1
+    assert review["review_status"] == "review_unavailable"
+    assert review["flagged_claims"][0]["check_type"] == "status"
+    diagnostics = review["diagnostics"]
+    assert diagnostics["error_type"] == "BadRequestError"
+    assert diagnostics["error_code"] == "json_validate_failed" and diagnostics["http_status"] == 400
+    assert diagnostics["provider"] == "groq" and diagnostics["model"] == "groq/test-model"
+    chars = sum(len(m["content"]) for m in complete.call_args.kwargs["messages"])
+    assert diagnostics["request_chars"] == chars
+    assert diagnostics["approx_input_tokens"] == (chars + 3) // 4
+    for secret in ("private draft", "fake-secret"):
+        assert secret not in caplog.text and secret not in str(verifier.review_metadata(review))
+
+
+def test_local_warnings_cannot_be_overridden_by_high_score(monkeypatch):
+    ask = Mock(return_value='{"score":10,"material_errors":[]}')
+    monkeypatch.setattr(verifier, "_ask", ask)
+    _, result = verifier.verify_and_repair("Deployed 12 GPUs [1].",
+                                         [{"url": "https://example.org", "snippet": "Listed 12 GPUs."}])
+    assert ask.call_count == 1
+    assert result["review_status"] == "needs_review"
+    assert verifier.review_metadata({"status": "unavailable"})["review_status"] == "review_unavailable"
+    assert verifier.review_metadata({"status": "passed", "score": 9})["review_status"] == "completed"
+
+
+def test_forecast_scope_and_spending():
+    assert not checks("Opened on 12 June 2025", "Opened June 12, 2025.")
+    assert not checks("The plant has opened, targeting 20 million units", "It expects 20 million units.")
+    assert not checks("The program allocated Rs. 1,25,000 crore", "Approved Rs. 1,25,000 crore.")
+    assert not checks("The program spent 1 crore", "The program spent 10 million.")
+    assert not checks("Listed capacity was 500 GPUs", "The agency listed 500 GPUs.")
+
+
+def test_pdf_review_subject():
+    from backend.pdf_exporter import generate_report_pdf
+    pdf = generate_report_pdf("Study", "# Study\n\nDraft.", {"review_status": "review_unavailable"})
+    assert pdf.startswith(b"%PDF") and b"review_unavailable" in pdf
+
+
+def test_saved_reports_replay_offline():
+    from eval_runs.replay_checks import ERRORS, replay
+    for name, labels in ERRORS.items():
+        caught, missed, wrong, extra, findings = replay(name)
+        assert caught | missed == set(labels)
+        assert not wrong and not extra
+        if name == "iter_3":
+            assert (9, "scale") in caught and (20, "status") in caught
+
+
+def test_approved_and_listed_balances_have_distinct_status():
+    assert not checks("The agency approved 15 crore", "The agency approved 15 crore.")
+    assert not checks("The budget projected 10 million", "The budget projected 10 million.")
+    assert checks("The team spent 15 crore", "The agency approved 15 crore.")[0]["check_type"] == "status"
+    assert checks("They deployed 300 GPUs", "The register listed 300 GPUs.")[0]["check_type"] == "status"
+
+
+def test_recheck_failure_preserves_prior_review(monkeypatch):
+    responses = Mock(side_effect=['{"score":8,"material_errors":[{"sentence":"Claim [1].",'
+                                  '"cited_source":1,"evidence_excerpt":"Evidence","issue":"Scope"}]}',
+                                  TimeoutError()])
+    monkeypatch.setattr(verifier, "_ask", responses)
+    monkeypatch.setattr(verifier, "_repair", lambda *args: "Revised [1].")
+    body, review = verifier.verify_and_repair("Claim [1].", [{"url": "https://example.org", "snippet": "Evidence"}])
+    assert body == "Claim [1]." and review["review_status"] == "needs_review"
+    assert review["diagnostics"]["stage"] == "recheck" and review["score"] == 8
+
+
+def test_recovered_provider_failure_is_recorded(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "fixture")
+    monkeypatch.setenv("GEMINI_API_KEY", "fixture")
+    monkeypatch.setenv("PLANNER_MODEL", "groq/test-model")
+    monkeypatch.setenv("WRITER_FALLBACK_MODELS", "gemini/lite")
+    reply = Mock()
+    reply.choices = [Mock(message=Mock(content='{"score":9,"material_errors":[]}'))]
+    complete = Mock(side_effect=[TimeoutError("private"), reply])
+    monkeypatch.setattr(verifier.litellm, "completion", complete)
+    _, review = verifier.verify_and_repair("Text [1].", [{"url": "https://example.org", "snippet": "Evidence."}])
+    assert complete.call_count == 2 and review["review_status"] == "completed"
+    assert review["diagnostics"]["provider"] == "gemini"
+    assert review["diagnostics"]["failed_attempts"][0]["error_type"] == "TimeoutError"
+    assert review["diagnostics"]["failed_attempts"][0]["provider"] == "groq"

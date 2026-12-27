@@ -1,3 +1,4 @@
+import json
 import streamlit as st
 import requests
 import time
@@ -150,6 +151,8 @@ else:
         # Render the report from the API response (source of truth), NOT a local file path,
         # which may be missing or stale inside the frontend container (Session 36 blank bug).
         report_content = data.get("final_report") or ""
+        review = data.get("claim_verification") or {}
+        state = review.get("review_status", "review_unavailable")
         if status == "completed" and report_content.strip():
             # Exclude raw URLs in References section from word count
             body_only = re.split(r'\n#{2,3}\s*References', report_content, flags=re.IGNORECASE)[0]
@@ -157,7 +160,8 @@ else:
             st.markdown(f"📄 **{word_count} words**")
             col_dl1, col_dl2, col_dl3 = st.columns(3)
             with col_dl1:
-                st.download_button("📄 MD", report_content, file_name="review.md", use_container_width=True)
+                draft_md = f"<!-- review_status: {state} -->\n\n{report_content}"
+                st.download_button("📄 MD", draft_md, file_name="review.md", use_container_width=True)
             with col_dl2:
                 bib_path = output_path.replace(".md", ".bib")
                 if os.path.exists(bib_path):
@@ -207,28 +211,33 @@ else:
             with m4:
                 st.metric("Body Word Count", f"{metrics.get('body_word_count', 0)} words")
             st.write("---")
-        with st.expander("Semantic Claim Verification"):
-            review = data.get("claim_verification") or {}
-            score = review.get("score")
-            if score is None:
-                st.info("No verification score available for this report.")
+        with st.expander("Semantic Claim Verification", expanded=status == "completed" and state != "completed"):
+            if state == "completed":
+                st.success("Review completed")
+            elif state == "needs_review":
+                st.warning("Needs review")
+            elif status == "completed":
+                st.warning("Review unavailable")
             else:
-                st.metric("Evidence review", f"{score:g}/10")
-                if review.get("status") == "passed":
-                    st.success("Score meets 9/10 with no material errors flagged.")
-                else:
-                    st.warning("Review recommended before publication.")
+                st.info("Waiting for a draft.")
+            if review.get("score") is not None:
+                st.metric("Evidence review", f"{review['score']:g}/10")
             if review.get("message"):
                 st.caption(review["message"])
-            for claim in review.get("flagged_claims", []):
-                st.text(claim["sentence"])
-                if claim.get("cited_source"):
-                    st.write(f"Source [{claim['cited_source']}]")
-                else:
-                    st.write("Evidence from an uncited approval")
-                st.text(claim["evidence_excerpt"])
-                st.text(claim["issue"])
-                st.divider()
+            if status == "completed":
+                metadata = {key: review.get(key) for key in ("score", "finding_count", "diagnostics")}
+                metadata["review_status"] = state
+                if metadata["diagnostics"]:
+                    st.json(metadata["diagnostics"])
+                st.download_button("Download review metadata", json.dumps(metadata, indent=2),
+                                   file_name=f"session_{session_id}_review.json", mime="application/json")
+            for i, claim in enumerate(review.get("flagged_claims", []), 1):
+                source = claim.get("cited_source")
+                label = f"Source [{source}]" if source else "Uncited approval"
+                with st.popover(f"{i}. {label} - {claim.get('check_type', 'Evidence check')}"):
+                    st.text(claim["sentence"])
+                    st.text(claim["issue"])
+                    st.text(claim["evidence_excerpt"])
         with st.expander("📝 Execution Logs", expanded=False):
             if os.path.exists(log_file):
                 with open(log_file, "r", encoding="utf-8", errors="replace") as f:
