@@ -45,7 +45,7 @@ from .models import SessionCreate, SourceResponse, SourceApprove, SessionStatus
 from .tasks.crew_tasks import citation_ids, prose_word_count
 from .tasks.claim_verifier import verify_and_repair
 from .crew import HierarchicalResearchCrew
-from .agents.crew_agents import get_research_llm, log_provider_split
+from .agents.crew_agents import get_research_llm, log_provider_split, with_model_fallback, writer_model
 from pathlib import Path
 import asyncio
 import json
@@ -471,9 +471,14 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
                 for s in citable_sources
             ]) or "No citable sources with real URLs were approved."
 
+            def write_report(model: str):
+                return crew.run_writing_phase(
+                    topic, sources_str, output_file, special_instructions,
+                    source_count=len(citable_sources), model=model,
+                )
+
             writing_output = await asyncio.to_thread(
-                crew.run_writing_phase, topic, sources_str, output_file,
-                special_instructions, source_count=len(citable_sources),
+                with_model_fallback, "Writer", writer_model(), write_report, retry=True
             )
             # A revision can reuse a session ID. The previous file may still
             # exist even when CrewAI returned a new, validated draft.
