@@ -31,6 +31,10 @@ from backend.tools.search_tools import (
     APIFY_TIMEOUT_SECONDS,
     APIFY_MAX_URLS,
     search_pool,
+    authority_tier,
+    authority_rank,
+    LAST_RESORT_DOMAINS,
+    matches_domain,
     WRITER_SNIPPET_CHARS,
     apify_session,
     enrich_snippet,
@@ -39,6 +43,7 @@ from backend.tools.search_tools import (
 from datetime import datetime, timezone
 from .models import SessionCreate, SourceResponse, SourceApprove, SessionStatus
 from .tasks.crew_tasks import citation_ids, prose_word_count
+from .tasks.claim_verifier import verify_and_repair
 from .crew import HierarchicalResearchCrew
 from .agents.crew_agents import get_research_llm, log_provider_split
 from pathlib import Path
@@ -139,41 +144,45 @@ def _doi_to_url(block: str) -> str:
         return f"https://doi.org/{doi}"
     return ""
 
-def _clean_title(title: str, url: str) -> str:
-    """Return a clean readable title for a source, avoiding bare site names like 'Medium' or 'Home'.
+def _clean_title(title: str, url: str, snippet: str = "") -> str:
+    """Prefer descriptive metadata, then evidence headings, sentences and URL slugs."""
+    from urllib.parse import unquote, urlsplit
 
-    If the scraped title is empty, a bare site name, or too short, derive a readable
-    title from the URL slug/path so References never print e.g. '5. Medium'.
-    """
-    title = (title or "").strip()
-    # Bare site-name titles that we want to replace
-    generic_titles = {
-        "medium", "home", "index", "about", "blog", "homepage", "site",
-        "login", "sign in", "register", "search", "documentation", "tutorial",
-        "overview", "welcome", "new", "article", "articles",
-    }
-    if title and title.lower() in generic_titles:
-        title = ""
-    if title and len(title) < 12:
-        title = ""
-
-    if title:
+    generic = re.compile(
+        r"(?i)^(?:press release(?: page)?|press information bureau|verified source|"
+        r"home(?:page)?|index|about|blog|login|sign in|register|search|documentation|"
+        r"tutorial|overview|welcome|new|articles?|medium|site|pressreleasepage)(?:\b|$)"
+    )
+    filename = re.compile(r"(?i)\.(?:pdf|xml|docx?|html?|aspx?|xlsx?)$")
+    title = " ".join((title or "").split())
+    if (len(title) >= 12 and not generic.match(title) and not filename.search(title)
+            and not title.startswith(("http://", "https://"))):
         return title
 
-    # Derive from URL: take path segments, slugify, capitalize
-    path = url.split('?')[0].split('#')[0]
-    segments = [s for s in path.split('/') if s]
-    if not segments:
-        return "Verified Source"
-    # Use the last meaningful segment(s), or the domain
-    slug = segments[-1]
-    # Slugify: replace -/_ with spaces, strip numeric suffix, title-case
-    words = re.split(r'[-_]+', slug)
-    words = [w for w in words if w and not re.fullmatch(r'\d+', w)]
-    if not words:
-        return "Verified Source"
-    readable = " ".join(w.capitalize() for w in words[:6])
-    return readable if readable.strip() else "Verified Source"
+    def readable(value):
+        words = re.sub(r"[*#_]+", " ", value).split()
+        return " ".join(words[:16]).rstrip(" ,:;.")
+
+    lines = (snippet or "").splitlines()
+    for line in sorted(lines, key=lambda line: not line.lstrip().startswith("#")):
+        if filename.search(line.strip()) or line.strip().startswith(("http://", "https://")):
+            continue
+        candidate = readable(re.split(r"(?<=[.!?])\s+", line.strip())[0])
+        if (len(candidate) >= 12 and not generic.match(candidate)
+                and not filename.search(candidate) and re.match(r"[^\W\d_]", candidate)):
+            return candidate
+
+    parsed = urlsplit(url)
+    filename_title = title if filename.search(title) and "://" not in title else ""
+    for part in [filename_title, *reversed(parsed.path.split("/"))]:
+        slug = filename.sub("", unquote(part))
+        words = re.sub(r"[-_]+", " ", slug).strip()
+        if re.fullmatch(r"(?i)bills?\s+\d+[a-z0-9]+", words):
+            words = re.sub(r"(?<=\d)(?=[a-z])|(?<=[a-z])(?=\d)", " ", words.lower())
+        if len(words) >= 5 and not generic.match(words) and not words.isdigit():
+            return " ".join(w.upper() if w.lower() in {"ai", "gpu", "us"} else w.capitalize()
+                            for w in words.split()[:12])
+    return parsed.hostname or "Verified Source"
 
 
 def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: set | None = None) -> list[Source]:
@@ -181,20 +190,19 @@ def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: se
     verified = search_pool()
     sources = []
     result_str = result_str or ""
-    if not result_str.strip() and (TOKEN_SAVER_MODE or not verified):
-        return [
-            Source(
-                session_id=session_id,
-                title="Research Dossier (Aggregated)",
-                url=PLACEHOLDER_URL,
-                snippet="No content generated.",
-                status="pending"
-            )
-        ]
-
     blocks = re.split(r'\n(?=###|\d+\.|\*\*Source:?\*\*)', result_str)
 
     seen_domains = set()
+    if not TOKEN_SAVER_MODE:
+        # Include verified alternatives before applying the cap. Stable sorting
+        # preserves the critic's preferences within each authority tier.
+        blocks.extend(verified)
+
+        def block_rank(block):
+            match = re.search(r'https?://[^\s\)]+', block)
+            return authority_rank(match.group()) if match and match.group() in verified else 4
+
+        blocks.sort(key=block_rank)
     for block in blocks:
         if len(sources) >= TARGET_SOURCES:
             break
@@ -228,14 +236,9 @@ def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: se
             title = meta.get("title", "Verified Source")
         else:
             title = meta if meta else "Verified Source"
-        if not title or title == "Verified Source":
-            domain = base
-            title = domain.capitalize()
-        # Clean up bare/short site-name titles (e.g. "Medium", "Home")
-        title = _clean_title(title, url)
-
         snippet = meta.get("snippet", "") if isinstance(meta, dict) else ""
         snippet = snippet or block[:WRITER_SNIPPET_CHARS]
+        title = _clean_title(title, url, snippet)
         sources.append(Source(
             session_id=session_id,
             title=title,
@@ -244,39 +247,6 @@ def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: se
             status="pending"
         ))
 
-    # Only supplement agent dossiers. Ranked results already include the best candidates.
-    if not TOKEN_SAVER_MODE and len(sources) < TARGET_SOURCES:
-        for v_url, v_meta in verified.items():
-            if len(sources) >= TARGET_SOURCES:
-                break
-            v_base = re.sub(r'https?://', '', v_url).split('/')[0].replace('www.', '').split('#')[0]
-            if (v_base in seen_domains or v_base in EXCLUDED_SEARCH_DOMAINS
-                    or v_url in excluded_urls or v_url in EXCLUDED_SEARCH_URLS):
-                continue
-            seen_domains.add(v_base)
-            if isinstance(v_meta, dict):
-                v_title = v_meta.get("title", v_base.capitalize())
-            else:
-                v_title = v_meta if v_meta else v_base.capitalize()
-            # Clean up bare/short site-name titles (e.g. "Medium", "Home")
-            v_title = _clean_title(v_title, v_url)
-            sources.append(Source(
-                session_id=session_id,
-                title=v_title,
-                url=v_url,
-                snippet=(v_meta.get("snippet", "") if isinstance(v_meta, dict) else "") or "Extracted from verified Tavily search result index.",
-                status="pending"
-            ))
-
-    # Fallback if no valid whitelisted URLs found
-    if not sources:
-        sources.append(Source(
-            session_id=session_id,
-            title="Research Dossier (Aggregated)",
-            url=PLACEHOLDER_URL,
-            snippet=result_str[:1000],
-            status="pending"
-        ))
     return sources
 
 async def run_research_phase_task(session_id: int, topic: str):
@@ -344,20 +314,15 @@ async def _run_research_phase_token_saver(topic: str) -> str:
             seen_urls.add(candidate["url"])
             candidates.append(candidate)
 
-    authority_boosted = {".gov", ".edu", ".ac.in", ".europa.eu"}
-    authority_domains = {
-        "worldbank.org", "ieee.org", "nature.com", "imd.gov.in", "arxiv.org",
-        "oecd.org", "unesco.org", "brookings.edu", "mckinsey.com", "weforum.org"
-    }
+    # A single fallback search is allowed only when all five searches came up empty.
+    if not candidates:
+        candidates = await asyncio.to_thread(search_tavily_results, topic, last_resort=True)
+    preferred = [c for c in candidates if not matches_domain(c["domain"], LAST_RESORT_DOMAINS)]
+    if preferred:
+        candidates = preferred
 
     def score_candidate(c):
         score = 0
-        domain = c["domain"]
-        # Domain authority boosts
-        if any(domain.endswith(d) for d in authority_boosted):
-            score += 12
-        if any(domain == d or domain.endswith("." + d) for d in authority_domains):
-            score += 10
         # Query keyword overlap
         query_words = {w.lower() for w in re.findall(r'\w+', c["query"]) if len(w) > 2}
         text = (c["title"] + " " + c["snippet"]).lower()
@@ -368,7 +333,7 @@ async def _run_research_phase_token_saver(topic: str) -> str:
             score += 2
         if any(sym in c["snippet"] for sym in ['%', 'â‚¹', 'Rs', '$', 'â‚¬']):
             score += 3
-        return score
+        return -authority_rank(c["url"]), score
 
     candidates.sort(key=score_candidate, reverse=True)
     # The approval parser accepts one source per domain. Spend crawl slots on
@@ -392,7 +357,7 @@ async def _run_research_phase_token_saver(topic: str) -> str:
     for i, c in enumerate(top_sources, 1):
         snippet = c["snippet"]
         # Clean up bare/short site-name titles (e.g. "Medium", "Home")
-        title = _clean_title(c["title"], c["url"])
+        title = _clean_title(c["title"], c["url"], snippet)
         VERIFIED_SEARCH_SOURCES[c["url"]] = {
             "title": title,
             "snippet": snippet,
@@ -498,9 +463,7 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
                         meta = {}
                     s["title"] = s.get("title") or meta.get("title")
                     s["snippet"] = s.get("snippet") or meta.get("snippet") or ""
-                    if not s["title"] or s["title"] == "Verified Source":
-                         domain = re.sub(r'https?://', '', url).split('/')[0].replace('www.', '')
-                         s["title"] = domain.capitalize()
+                    s["title"] = _clean_title(s["title"], url, s["snippet"])
                     citable_sources.append(s)
 
             sources_str = "\n".join([
@@ -532,6 +495,10 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
                 clean_body = re.sub(r'\n\s*Note:.*$', '', clean_body, flags=re.IGNORECASE | re.DOTALL).strip()
                 # Strip stray trailing horizontal rules (--- / ***) left just before the References block
                 clean_body = re.sub(r'(\n\s*(?:-{3,}|\*{3,}|\_{3,})\s*)+$', '', clean_body).strip()
+
+                clean_body, verification = await asyncio.to_thread(
+                    verify_and_repair, clean_body, citable_sources
+                )
 
                 # Build clean, deterministic IEEE-style References section from actual approved sources
                 ref_lines = ["\n\n## References\n"]
@@ -592,6 +559,7 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
                 # even if the file write failed or the file isn't visible to the frontend container.
                 if final_content.strip():
                     session.final_report = final_content
+                    session.claim_verification = verification
                     # Keep Article row in sync (dedupe by session_id)
                     existing_article = await db.execute(
                         select(Article).where(Article.session_id == session_id)
@@ -631,8 +599,7 @@ async def get_session(session_id: int, db: AsyncSession = Depends(get_db)):
     session = await db.get(ResearchSession, session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
-    # Computed on the fly (no DB migration needed): audit the stored report against
-    # this session's approved sources so old and new completed sessions both report metrics.
+    # Audit the stored report against this session's approved sources so old and new completed sessions both report metrics.
     result = await db.execute(select(Source).filter(Source.session_id == session_id))
     payload = SessionStatus.model_validate(session)
     payload.integrity_metrics = compute_integrity_metrics(
@@ -644,7 +611,11 @@ async def get_session(session_id: int, db: AsyncSession = Depends(get_db)):
 @app.get("/sessions/{session_id}/sources", response_model=list[SourceResponse])
 async def get_sources(session_id: int, db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(Source).filter(Source.session_id == session_id))
-    return result.scalars().all()
+    return [
+        SourceResponse(**vars(source), authority_tier=authority_tier(source.url), target_sources=TARGET_SOURCES)
+        for source in result.scalars().all()
+        if source.url and source.url.startswith(("http://", "https://"))
+    ]
 
 @app.get("/sessions/{session_id}/export/pdf")
 async def export_session_pdf(session_id: int, db: AsyncSession = Depends(get_db)):
@@ -684,6 +655,7 @@ async def reload_session(session_id: int, background_tasks: BackgroundTasks, db:
         raise HTTPException(status_code=404, detail="Session not found")
 
     session.status = "researching"
+    session.claim_verification = None
 
     # Clean up DB records for this session
     await db.execute(delete(Source).where(Source.session_id == session_id))
@@ -716,6 +688,7 @@ async def approve_sources(session_id: int, data: SourceApprove, background_tasks
         raise HTTPException(status_code=404, detail="Session not found")
 
     session.status = "writing"
+    session.claim_verification = None
     session.special_instructions = data.special_instructions
     await db.commit()
 

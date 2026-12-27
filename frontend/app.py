@@ -207,6 +207,25 @@ else:
             with m4:
                 st.metric("Body Word Count", f"{metrics.get('body_word_count', 0)} words")
             st.write("---")
+        with st.expander("Semantic Claim Verification"):
+            review = data.get("claim_verification") or {}
+            score = review.get("score")
+            if score is None:
+                st.info("No verification score available for this report.")
+            else:
+                st.metric("Evidence review", f"{score:g}/10")
+                if review.get("status") == "passed":
+                    st.success("Score meets 9/10 with no material errors flagged.")
+                else:
+                    st.warning("Review recommended before publication.")
+            if review.get("message"):
+                st.caption(review["message"])
+            for claim in review.get("flagged_claims", []):
+                st.text(claim["sentence"])
+                st.write(f"Source [{claim['cited_source']}]")
+                st.text(claim["evidence_excerpt"])
+                st.text(claim["issue"])
+                st.divider()
         with st.expander("📝 Execution Logs", expanded=False):
             if os.path.exists(log_file):
                 with open(log_file, "r", encoding="utf-8", errors="replace") as f:
@@ -255,19 +274,13 @@ else:
         if not sources:
             st.error("⚠️ No sources found. The search returned zero valid results. Please try a different topic.")
         else:
+            target = sources[0].get("target_sources", 10)
+            stronger = sum(s.get("authority_tier", "").startswith(("Tier 1", "Tier 2")) for s in sources)
+            st.caption(f"{len(sources)} sources found / Target {target} / {stronger} institutional or trade/research")
             approved_ids = []
             for s in sources:
-                # Add credibility badges based on URL patterns
-                url = s['url'].lower()
-                badge = ""
-                if any(ext in url for ext in ['.gov', '.edu', '.ac.in']):
-                    badge = "🎓"
-                elif 'nature.com' in url or 'ieee.org' in url or 'sciencedirect.com' in url:
-                    badge = "🏛️"
-                elif 'wikipedia.org' in url:
-                    badge = "🌐"
-
-                label = f"{badge} {s['title']} ({s['url']})" if badge else f"{s['title']} ({s['url']})"
+                tier = s.get("authority_tier", "Tier 3: Secondary")
+                label = f"**{tier}** {s['title']} ({s['url']})"
 
                 if st.checkbox(label, value=True, key=s['id']):
                     approved_ids.append(s['id'])
