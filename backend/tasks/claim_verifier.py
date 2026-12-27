@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import litellm
 from pydantic import BaseModel, ConfigDict, Field
 
-from backend.agents.crew_agents import research_model, writer_model
+from backend.agents.crew_agents import research_model, with_model_fallback, writer_model
 from backend.tasks.crew_tasks import citation_ids, report_guardrail
 from backend.tools.search_tools import WRITER_SNIPPET_CHARS, authority_tier
 
@@ -54,6 +54,11 @@ class Review(BaseModel):
 
 
 def _ask(model: str, prompt: str, payload: dict) -> str:
+    role = "Claim Verifier" if prompt == REVIEW_PROMPT else "Claim repair"
+    return with_model_fallback(role, model, lambda selected: _complete(selected, prompt, payload))
+
+
+def _complete(model: str, prompt: str, payload: dict) -> str:
     provider = model.split("/", 1)[0]
     key = os.getenv(provider.upper() + "_API_KEY", "").strip()
     if not key:
