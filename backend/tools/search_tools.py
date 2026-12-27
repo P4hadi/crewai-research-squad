@@ -24,7 +24,7 @@ LAST_RESORT_DOMAINS = {
     "visionias.in", "insightsonindia.com", "byjus.com", "testbook.com", "substack.com",
 }
 DEFAULT_BLOCKED_DOMAINS = LAST_RESORT_DOMAINS | {
-    "instagram.com", "facebook.com", "tiktok.com", "pinterest.com",
+    "linkedin.com", "instagram.com", "facebook.com", "tiktok.com", "pinterest.com",
     "quora.com", "x.com", "twitter.com", "reddit.com", "youtube.com",
     "medium.com", "blogspot.com", "wordpress.com", "swiftorial.com",
     "geeksforgeeks.org", "tutorialspoint.com"
@@ -103,7 +103,7 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
 
     generic = re.compile(
         r"(?i)^(?:press release(?: page)?|press information bureau|verified source|"
-        r"home(?:page)?|index|about|blog|login|sign in|register|search|documentation|"
+        r"executive summary$|home(?:page)?|index|about|blog|login|sign in|register|search|documentation|"
         r"tutorial|overview|welcome|new|articles?|medium|site|pressreleasepage)(?:\b|$)"
     )
     filename = re.compile(r"(?i)\.(?:pdf|xml|docx?|html?|aspx?|xlsx?)$")
