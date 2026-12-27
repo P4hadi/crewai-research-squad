@@ -42,6 +42,13 @@ report_writing_task:
     identify limitations and give a bounded outlook. Cite BOTH paragraphs.
 
     Evidence rules for all five sections:
+    - Copy quantities exactly, including comma grouping, decimals and scale suffixes.
+      A product name is not a measured parameter count. Omit ambiguous quantities.
+    - Keep "expects", "targets", "plans" or "projected" directly beside forecasts
+      even in the abstract and table. Never convert an expectation into a result.
+      Compare dated snapshots only when they count the same population. A proposal,
+      unveiling, public release and deployment are distinct events. Do not infer
+      causality from event order. State when evidence cannot resolve a discrepancy.
     - Every paragraph must support its claims with numbered inline citations like [1] or [2].
       For multiple sources, prefer separate brackets such as [1], [2].
       Use only sources that substantively support claims. With six or more approvals

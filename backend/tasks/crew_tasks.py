@@ -86,6 +86,10 @@ def report_guardrail(output, source_count: int | None = None) -> tuple[bool, Any
             issues.append(f"Cite at least {required} distinct approved sources with substantive evidence.")
         if cited - approved:
             issues.append(f"Remove unapproved citations {sorted(cited - approved)}.")
+    malformed = re.search(r"\b\d+\.\d+,\d{3}\b", text)
+    if malformed:
+        issues.append(f"Check the mixed decimal and grouping separators in {malformed.group()}. "
+                      "Copy the exact figure and scale from its source.")
     if FILLER.search(text):
         issues.append("Replace generic gap statements with a specific limitation and its implications.")
     for heading, section in zip(headings, sections[2::2]):
