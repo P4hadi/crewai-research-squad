@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Event
 from typing import Dict
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from crewai.tools import tool
 import requests
 import re
@@ -61,64 +61,137 @@ def authority_tier(url: str) -> str:
 WRITER_SNIPPET_CHARS = 1000
 
 
-def extract_key_sentences(text: str, query: str, max_chars: int = WRITER_SNIPPET_CHARS) -> str:
-    """Select high-signal sentences within the writer input budget.
+_FOOTER = re.compile(
+    r"(?i)\b(?:e-?)?ISSN\s*:?\s*\d{4}[- ]?\d{3}[\dX]\b|"
+    r"\bAdv (?:Bioeng|Biotechnol) Biomed Sci Res\b"
+    r"(?:,?\s*\d{4}(?:,\s*\d+\(\d+\),?\s*[\d-]+)?)?|"
+    r"\bVolume\s+\w+\s*\|\s*(?:Special\s+)?Issue\s+\w+(?:\s*\|[^\n]*)?|"
+    r"(?m:^\s*(?:page\s+)?\d{1,4}(?:\s+(?:of|/)\s+\d+)?\s*(?:\||$))"
+)
 
-    Splits text into sentences, scores each by query keyword overlap + presence of
-    quantitative/factual markers (digits, %, Rs, â‚¹, $, years 20xx), and keeps only
-    the highest-value sentences up to max_chars.
-    """
-    text = (text or "").strip()
+
+def clean_snippet(text: str) -> str:
+    """Remove recurring PDF page furniture before selecting evidence."""
+    lines = []
+    for line in (text or "").splitlines():
+        line = re.sub(r"(?i)^\s*(?:page\s+)?\d{1,4}\s*[-|]\s+(?=[A-Za-z])", "", line)
+        if re.match(r"(?i)^\s*(?:citation:|cite this article|how to cite|copyright\b)", line):
+            continue
+        line = _FOOTER.sub("", line).strip(" |")
+        if line and not re.fullmatch(r"(?i)(?:original research|open access|press release(?: page)?)", line):
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def publication_ids(url: str, snippet: str) -> set[str]:
+    excerpt = re.split(r"(?im)^\s*#*\s*(?:references|bibliography)\s*$", snippet, maxsplit=1)[0]
+    text = unquote(url + "\n" + excerpt).lower()
+    ids = set()
+    for doi in re.findall(r"\b10\.\d{4,9}/[-._;()/:a-z0-9]+", text):
+        doi = doi.rstrip(".,;:")
+        if doi.count(")") > doi.count("("):
+            doi = doi[:-1]
+        ids.add(doi)
+    ids.update("pmc" + n for n in re.findall(r"\bpmc(?:id)?\s*:?\s*(?:pmc)?(\d+)\b", text))
+    for match in re.findall(r"\b(?:pmid\s*:?\s*|pubmed\.ncbi\.nlm\.nih\.gov/|pubmed/)(\d+)\b", text):
+        ids.add("pmid:" + match)
+    return ids
+
+
+def clean_title(title: str, url: str, snippet: str = "") -> str:
+    """Prefer descriptive metadata, then evidence headings, sentences and URL slugs."""
+
+    generic = re.compile(
+        r"(?i)^(?:press release(?: page)?|press information bureau|verified source|"
+        r"home(?:page)?|index|about|blog|login|sign in|register|search|documentation|"
+        r"tutorial|overview|welcome|new|articles?|medium|site|pressreleasepage)(?:\b|$)"
+    )
+    filename = re.compile(r"(?i)\.(?:pdf|xml|docx?|html?|aspx?|xlsx?)$")
+    title = " ".join((title or "").split())
+    noise = re.compile(
+        r"(?i)\b(?:ISSN|original research|press release|special issue|volume\s+\w+\s*\||"
+        r"adv bioeng biomed sci res|review of international studies)\b|(?:\.{3,}|\u2026)(?:\s*[:|\-].*)?$"
+    )
+    if (not noise.search(title) and len(title) >= 12 and not generic.match(title) and not filename.search(title)
+            and not re.match(r"(?i)^(?:https?://|page \d+|vol(?:ume)?\.? \d+|[\w-]+\s*[:|]\s*issue \d+)", title)):
+        return title
+
+    def readable(value):
+        words = re.sub(r"[*#_]+", " ", value).split()
+        return " ".join(words[:26]).rstrip(" ,:;.")
+
+    lines = clean_snippet(snippet).splitlines()
+    citation = re.search(r"(?i)\bcitation:\s*.{2,100}?\((?:19|20)\d{2}\)\.\s+(.+?)\.\s", " ".join((snippet or "").splitlines()[:5]))
+    if citation and len(citation[1]) >= 12 and not noise.search(citation[1]):
+        return readable(citation[1])
+    for line in sorted(lines, key=lambda line: not line.lstrip().startswith("#")):
+        if re.match(r"(?i)^(?:volume|vol\.|issue|page|pp\.)\s+\d", line):
+            continue
+        if re.match(r"(?i)^(?:doi\s*:|pmid\b|pmcid\b|corresponding author|received:|submitted:|copyright)", line):
+            continue
+        if filename.search(line.strip()) or line.strip().startswith(("http://", "https://")):
+            continue
+        if noise.search(line) or generic.match(line.lstrip("#* ")):
+            continue
+        candidate = readable(re.split(r"(?<=[.!?])\s+", line.strip())[0])
+        if (len(candidate) >= 12 and not generic.match(candidate)
+                and not filename.search(candidate) and re.match(r"[^\W\d_]", candidate)):
+            return candidate
+
+    parsed = urlsplit(url)
+    filename_title = title if filename.search(title) and "://" not in title and not noise.search(title) else ""
+    for part in [filename_title, *reversed(parsed.path.split("/"))]:
+        slug = filename.sub("", unquote(part))
+        if re.match(r"(?i)^(?:doi|pmc|pdf|download|uploads?|handle|files?|content|fulltext|open-access-articles)$", slug):
+            continue
+        slug = re.sub(r"(?i)(?:^|[-_])(?:pmc\d+|[a-z]{2,6}\d{5,}|\d{5,})(?=$|[-_])", " ", slug)
+        words = re.sub(r"[-_]+", " ", slug).strip()
+        if re.fullmatch(r"(?i)bills?\s+\d+[a-z0-9]+", words):
+            words = re.sub(r"(?<=\d)(?=[a-z])|(?<=[a-z])(?=\d)", " ", words.lower())
+        if len(words) >= 5 and not noise.search(words) and not generic.match(words) and not words.isdigit():
+            return " ".join(w.upper() if w.lower() in {"ai", "gpu", "us"} else w.capitalize()
+                            for w in words.split()[:12])
+    return parsed.hostname or "Verified Source"
+
+
+def extract_key_sentences(text: str, query: str, max_chars: int = WRITER_SNIPPET_CHARS) -> str:
+    """Rank measured outcomes ahead of setup details, then restore reading order."""
+    if max_chars <= 0:
+        return ""
+    text = clean_snippet(text)
     if len(text) <= max_chars:
         return text
-
-    # Split into sentences using punctuation boundaries
-    raw_sentences = re.split(r'(?<=[.!?])\s+', text)
-    if not raw_sentences:
-        return text[:max_chars]
-
-    query_words = {w.lower() for w in re.findall(r'\w+', query) if len(w) > 2}
-
+    terms = {w.casefold() for w in re.findall(r"\w+", query) if len(w) > 2}
+    sentences = re.split(r"(?<=[.!?])\s+|\n+", text)
     scored = []
-    for s in raw_sentences:
-        s_lower = s.lower()
-        score = 0
-        # Keyword overlap bonus
-        for qw in query_words:
-            if qw in s_lower:
-                score += 3
-        # Quantitative/factual marker bonus (digits, symbols, years)
-        if re.search(r'\d', s):
+    for index, sentence in enumerate(sentences):
+        lower = sentence.casefold()
+        score = min(9, 3 * sum(word in lower for word in terms))
+        if re.search(r"\b(results?|conclusions?|findings?|outcomes?)\b", lower):
+            score += 6
+        if re.search(r"\b(sensitivity|specificity|ungrad\w*|accuracy|auc|precision|recall)\b", lower):
+            score += 12
+        if re.search(r"%|\bpercent(?:age)?\b|[$\u20b9]\s*\d|\b(?:crores?|usd|inr)\b", lower):
+            score += 10
+        if re.search(r"\bn\s*=\s*\d|\b[\d,]+\s+(?:patients|participants|subjects|samples|adults)\b", lower):
+            score += 7
+        if re.search(r"\b(?:ungradable|ungradability|unreadable|uninterpretable)\b", lower):
+            score += 8
+        if re.search(r"\d", sentence):
             score += 2
-        if any(sym in s for sym in ['%', 'â‚¹', 'Rs', '$', 'â‚¬', 'INR', 'USD']):
-            score += 3
-        if re.search(r'20\d{2}', s):  # 20xx years
-            score += 2
-
-        # Penalize very short fragment sentences
-        if len(s.strip()) < 20:
-            score -= 1
-
-        scored.append((score, s.strip()))
-
-    # Sort descending by score, maintaining relative order for ties where possible
-    scored.sort(key=lambda x: x[0], reverse=True)
+        scored.append((score, index, sentence))
 
     kept = []
-    current_len = 0
-    # Add a mandatory filter for high-signal sentences only
-    for score, s in scored:
-        # Require at least score >= 3 (e.g., keyword match) to include in the output
-        if score < 3:
+    seen = set()
+    remaining = max_chars
+    for score, index, sentence in sorted(scored, key=lambda item: -item[0]):
+        if score < 3 or len(sentence) > remaining or sentence in seen:
             continue
-        if current_len + len(s) + 1 <= max_chars:
-            kept.append(s)
-            current_len += len(s) + 1
-        else:
-            break
+        seen.add(sentence)
+        kept.append((index, sentence))
+        remaining -= len(sentence) + 1
+    return " ".join(s for _, s in sorted(kept)) if kept else text[:max_chars]
 
-    # If filter was too aggressive, fallback to original raw text
-    return " ".join(kept) if kept else text[:max_chars]
 
 # URLs/domains excluded by a Reload Sources action so re-runs return different sites
 EXCLUDED_SEARCH_URLS = set()
@@ -178,18 +251,15 @@ def search_tavily_results(query: str, *, last_resort: bool = False) -> list[dict
         if matches_domain(domain, excluded_domains):
             continue
         title = str(item.get("title") or "Verified Source").strip()
-        snippet = extract_key_sentences(str(item.get("content") or ""), query, max_chars=WRITER_SNIPPET_CHARS)
+        content = str(item.get("content") or "")
+        snippet = extract_key_sentences(content, query, max_chars=WRITER_SNIPPET_CHARS)
         VERIFIED_SEARCH_URLS.add(source_url)
-        meta = {"title": title, "snippet": snippet}
+        # Capture identifiers and headings before result scoring drops metadata.
+        meta = {"title": clean_title(title, source_url, content), "snippet": snippet,
+                "publication_ids": publication_ids(source_url, content)}
         VERIFIED_SEARCH_SOURCES[source_url] = meta
         search_pool()[source_url] = meta
-        results.append({
-            "url": source_url,
-            "domain": domain,
-            "title": title,
-            "snippet": snippet,
-            "query": query,
-        })
+        results.append({"url": source_url, "domain": domain, "query": query, **meta})
     return results
 
 

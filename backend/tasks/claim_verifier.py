@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 from types import SimpleNamespace
 
 import litellm
@@ -24,6 +25,13 @@ Flag scope inflation (one model to several),
 target/forecast converted to completed outcome or hard deadline, changes of units,
 denominators, dates, periods or program scope (combined phases vs one phase), and
 new entities in the conclusion unsupported by the preceding body.
+Recalculate each count divided by its stated sample size using the printed precision.
+Check subgroup vs total denominators, including across sentences. Flag current national
+and workforce estimates missing a measurement year. For Indian hospitals, require a
+jurisdictional basis for HIPAA/GDPR. A diagnostic accuracy study alone cannot demonstrate
+shorter waits, fewer journeys, fewer complications or better health outcomes.
+Check deterministic warnings against the excerpts. Preserve uncertainty if the source
+itself is inconsistent. Never invent a corrected count, date, endpoint or legal basis.
 Score 0-10: factual/unit/scope accuracy 4, source authority 2, analytical depth 2,
 citation traceability 1, structure/writing 1. Return only JSON:
 {"score":9.5,"material_errors":[{"sentence":"exact unique text including citations",
@@ -72,9 +80,98 @@ def _complete(model: str, prompt: str, payload: dict) -> str:
     return result.choices[0].message.content
 
 
+_TOTAL = re.compile(
+    r"(?i)\b(?:out of|of the|of|among|total of|sample of|analy[sz]ed|included|enrolled)"
+    r"\s+(\d[\d,]*)\s+(?:eligible\s+|observational\s+)?"
+    r"(?:participants|patients|studies|trials|records|subjects|people|models)\b"
+)
+_SHARE = re.compile(
+    r"(?i)\b(\d[\d,]*)\b\s*(?:(?:out of|of|/)\s*(\d[\d,]*)\b)?"
+    r"(?:\s+(?:participants|patients|studies|trials|records|subjects|models))?"
+    r"\s*,?\s*(?:(?:or|representing|accounting for|stated as|reported as|i\.e\.)\s*|\(\s*|=\s*)"
+    r"(\d+(?:\.\d+)?)\s*%"
+)
+
+
+def _population(text: str) -> int | None:
+    numbers = _TOTAL.findall(text) + re.findall(r"(?i)\bn\s*=\s*(\d[\d,]*)\b", text)
+    numbers += re.findall(r"(?i)\b(\d[\d,]*)\s+(?:trials|studies|patients|participants) were analy[sz]ed", text)
+    totals = {int(n.replace(",", "")) for n in numbers}
+    return totals.pop() if len(totals) == 1 else None
+
+
+def _arithmetic_issues(sentence: str, excerpt: str, prior: int | None) -> list[str]:
+    issues = []
+    for pair in _SHARE.finditer(sentence):
+        count, total, percent = pair.groups()
+        count = int(count.replace(",", ""))
+        total = int(total.replace(",", "")) if total else prior
+        if not total:
+            total = _population(excerpt)
+        if not total:
+            continue
+        digits = len(percent.partition(".")[2])
+        expected = 100 * count / total
+        if abs(expected - float(percent)) > 0.5 * 10 ** -digits + 1e-9:
+            issues.append(f"{count}/{total} implies {expected:.{digits}f}%, reported {percent}%. Check denominator.")
+    return issues
+
+
+def local_flags(body: str, evidence: dict) -> list[dict]:
+    """Surface auditable risk signals even when the semantic service is unavailable."""
+    india = re.search(r"(?i)\bindia(?:n)?\b", body)
+    populations = {}
+    flags = []
+    for line in body.splitlines():
+        if line.startswith("#"):
+            populations.clear()
+            continue
+        for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z])", line.strip()):
+            ids = sorted(citation_ids(sentence) & evidence.keys())
+            if not ids:
+                continue
+            number = ids[0]
+            excerpt = evidence[number]["excerpt"]
+            text = re.sub(r"\[[\d,\s]+\]", "", sentence)
+            problems = []
+            if len(ids) == 1:
+                population = _population(text)
+                if population:
+                    populations[number] = population
+                problems.extend(_arithmetic_issues(text, excerpt, populations.get(number)))
+            elif _SHARE.search(text):
+                # Multi-source claims need an explicit denominator to attribute the warning.
+                problems.extend(_arithmetic_issues(text, "", None))
+            if (re.search(r"(?i)\b(?:national\w*|population|workforce|physicians?|doctors?|nurses?|"
+                          r"healthcare professionals?|health workers?|medical staff|trained professionals?)\b", text)
+                    and re.search(r"\d[\d,.]*\s*(?:%|percent|per\s+\d|million|lakh|crore|physicians?|doctors?|nurses?)", text, re.I)
+                    and not re.search(r"\b(?:19|20)\d{2}\b|historical|undated|year unspecified", text, re.I)):
+                problems.append("National or workforce statistic lacks a measurement year.")
+            if (india and re.search(r"\b(?:HIPAA|GDPR)\b", text)
+                    and not re.search(r"(?i)cross[- ]border|territorial|jurisdiction|covered entit|"
+                                      r"business associate|EU residents|where applicable|does not apply", text)):
+                problems.append("Explain the foreign regulation's applicability in India.")
+            if (re.search(r"(?i)accuracy|sensitivity|specificity|diagnostic performance|auc\b", excerpt)
+                    and re.search(r"(?i)\b(?:reduces?|reduced|improves?|improved|prevents?|prevented|"
+                                  r"shortens?|shortened|eliminates?|eliminated|saves?|cuts?|lowers?|lowered|decreases?|decreased)\b", text)):
+                for outcome in ("travel", "waiting time", "wait time", "journeys", "mortality", "hospitalization",
+                                "comorbidities", "complications", "patient outcomes", "health outcomes"):
+                    if outcome in text.lower() and not any(outcome in evidence[n]["excerpt"].lower() for n in ids):
+                        problems.append(f"Check clinical benefit beyond the measured endpoint: {outcome}.")
+                        break
+            if problems:
+                flags.append(Claim(sentence=sentence, cited_source=number, evidence_excerpt=excerpt,
+                                   issue=" ".join(problems)).model_dump())
+    return flags
+
+
 def _review(body: str, evidence: dict) -> Review:
     model = research_model() if os.getenv("GROQ_API_KEY", "").strip() else LITE_MODEL
-    review = Review.model_validate_json(_ask(model, REVIEW_PROMPT, {"report": body, "sources": evidence}))
+    payload = {"report": body, "sources": evidence}
+    warnings = local_flags(body, evidence)
+    if warnings:
+        payload["checks"] = [{"sentence": flag["sentence"], "issue": flag["issue"]} for flag in warnings]
+    review = Review.model_validate_json(_ask(model, REVIEW_PROMPT, payload))
     for claim in review.material_errors:
         source = evidence[claim.cited_source]
         if claim.sentence not in body:
@@ -122,6 +219,7 @@ def _repair(body: str, claims: list[Claim], evidence: dict) -> str:
 
 def verify_and_repair(body: str, sources: list[dict]) -> tuple[str, dict]:
     """Keep the last scored, structurally valid draft on any provider failure."""
+    evidence = {}
     result = {"status": "unavailable", "score": None, "flagged_claims": [],
               "message": "Verification unavailable. The original draft was retained."}
     try:
@@ -151,4 +249,10 @@ def verify_and_repair(body: str, sources: list[dict]) -> tuple[str, dict]:
     except Exception as exc:
         # Keep retrieved text, provider payloads and credentials out of logs.
         logger.warning("Claim review stopped (%s). Keeping the last validated report.", type(exc).__name__)
+    # Warnings use the final text. They never initiate a separate model pass.
+    for warning in local_flags(body, evidence):
+        if not any(c["sentence"] == warning["sentence"] for c in result["flagged_claims"]):
+            result["flagged_claims"].append(warning)
+        if result["status"] == "passed":
+            result["status"] = "needs_review"
     return body, result
