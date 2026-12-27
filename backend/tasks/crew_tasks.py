@@ -38,6 +38,26 @@ REPORT_SECTIONS = (
 )
 
 
+FILLER = re.compile(
+    r"(?i)\b(?:identifying|identify|addressing|understanding)\s+(?:\w+\s+){0,6}gaps?\b"
+    r"[^.!?\n]{0,100}\b(?:further|more|additional)\s+(?:research|investigation|study|studies)\b"
+)
+
+
+def missing_outcome(cell: str) -> bool:
+    """A study location or collection window is not a measured outcome."""
+    cell = NUMERIC_CITATION.sub("", cell).strip()
+    cell = re.sub(r"\b(?:19|20)\d{2}\b", "", cell)
+    cell = re.sub(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*\s+\d{1,2}\b", "", cell, flags=re.I)
+    return not re.search(
+        r"(?i)%|\b(?:USD|INR|EUR|GBP)\s*\d|[$\u20b9]|\d+(?:\.\d+)?\s*(?:ms|seconds?|hours?|days?|patients?|cases?|samples?|crores?|million|billion)\b|"
+        r"\b(?:increas\w*|decreas\w*|better|worse|higher|lower|outperform\w*|improv\w*|"
+        r"reduc\w*|unchanged|no difference|achieved|detected|failed|equivalent|comparable)\b|"
+        r"\b(?:accuracy|sensitivity|specificity|auc|score|rate|cost|n)\s*[:=]?\s*\d|^\s*\d+(?:\.\d+)?\s*$",
+        cell,
+    )
+
+
 def report_guardrail(output, source_count: int | None = None) -> tuple[bool, Any]:
     """Ask the writer to correct unsupported formatting before saving its draft."""
     text = output.raw.strip()
@@ -53,10 +73,14 @@ def report_guardrail(output, source_count: int | None = None) -> tuple[bool, Any
         approved = set(range(1, source_count + 1))
         body = re.split(r"(?im)^#{2,3}\s+References\b", text, maxsplit=1)[0]
         cited = citation_ids(body)
-        if approved - cited:
-            issues.append(f"Support relevant body claims with missing sources {sorted(approved - cited)}.")
+        # Round 70% up using integers so a borderline value cannot round down.
+        required = min(source_count, max(5, (7 * source_count + 9) // 10))
+        if len(cited & approved) < required:
+            issues.append(f"Cite at least {required} distinct approved sources with substantive evidence.")
         if cited - approved:
             issues.append(f"Remove unapproved citations {sorted(cited - approved)}.")
+    if FILLER.search(text):
+        issues.append("Replace generic gap statements with a specific limitation and its implications.")
     for heading, section in zip(headings, sections[2::2]):
         if heading == REPORT_SECTIONS[2]:
             rows = [line.strip().strip("|").split("|") for line in section.splitlines()
@@ -65,6 +89,12 @@ def report_guardrail(output, source_count: int | None = None) -> tuple[bool, Any
                 issues.append("Include a comparison table with a final Source column and two or more data rows.")
             elif any(not citation_ids(row[-1]) for row in rows[2:]):
                 issues.append("Cite the Source cell of each comparison row.")
+            if rows:
+                for col, label in enumerate(rows[0]):
+                    if re.search(r"(?i)\b(?:metrics?|outcomes?|results?)\b", label):
+                        if any(col >= len(row) or missing_outcome(row[col]) for row in rows[2:]):
+                            issues.append("Give a measured outcome in every metric cell, beyond dates and locations.")
+                            break
             section = section.rsplit("|", 1)[-1]
         paragraphs = [p for p in re.split(r"\n\s*\n", section.strip()) if p.strip()]
         if heading == REPORT_SECTIONS[2] and len(paragraphs) not in (2, 3):

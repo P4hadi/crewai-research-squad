@@ -222,7 +222,10 @@ else:
                 st.caption(review["message"])
             for claim in review.get("flagged_claims", []):
                 st.text(claim["sentence"])
-                st.write(f"Source [{claim['cited_source']}]")
+                if claim.get("cited_source"):
+                    st.write(f"Source [{claim['cited_source']}]")
+                else:
+                    st.write("Evidence from an uncited approval")
                 st.text(claim["evidence_excerpt"])
                 st.text(claim["issue"])
                 st.divider()

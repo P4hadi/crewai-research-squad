@@ -1,0 +1,52 @@
+"""Identify the same publication across mirrors and publisher landing pages."""
+
+import re
+from difflib import SequenceMatcher
+from urllib.parse import urlsplit
+
+from .search_tools import authority_rank, clean_snippet, clean_title, publication_ids
+
+
+def normalized_title(title: str) -> str:
+    return " ".join(re.findall(r"\w+", title.casefold().replace("_", " ")))
+
+
+def same_title(a: str, b: str) -> bool:
+    if a == b and len(a) >= 12 and a not in {"research article", "original article"}:
+        return True
+    if min(len(a), len(b)) < 24:
+        return False
+    return a[:41] == b[:41] or SequenceMatcher(None, a, b).ratio() >= 0.82
+
+
+def curate(candidates: list[dict], limit: int) -> list[dict]:
+    """Keep ranking order, replacing a mirror in place with a better edition."""
+    selected = []
+    for item in candidates:
+        url = item["url"]
+        host = urlsplit(url).hostname or ""
+        snippet = item.get("snippet") or ""
+        title = clean_title(item.get("title"), url, snippet)
+        ids = publication_ids(url, snippet) | set(item.get("publication_ids", ()))
+        key = normalized_title(title)
+        if title == host:
+            key = ""
+        preferred = host in {"pmc.ncbi.nlm.nih.gov", "pubmed.ncbi.nlm.nih.gov", "doi.org"}
+        quality = (bool(key), preferred, -authority_rank(url), len(key))
+        source = dict(item, title=title, snippet=clean_snippet(snippet), publication_ids=ids)
+        for index, (previous, name, rank) in enumerate(selected):
+            if ids & previous["publication_ids"] or same_title(name, key):
+                if quality > rank:
+                    source["publication_ids"].update(previous["publication_ids"])
+                    selected[index] = (source, key, quality)
+                else:
+                    previous["publication_ids"].update(ids)
+                break
+        else:
+            selected.append((source, key, quality))
+
+    distinct = {}
+    for source, _, _ in selected:
+        domain = (urlsplit(source["url"]).hostname or "").removeprefix("www.")
+        distinct.setdefault(domain, source)
+    return list(distinct.values())[:limit]

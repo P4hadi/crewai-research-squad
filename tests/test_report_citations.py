@@ -1,5 +1,6 @@
 """Regression coverage for grouped citations in the writer guardrail."""
 
+import re
 import unittest
 from types import SimpleNamespace
 
@@ -18,8 +19,8 @@ def grouped_report():
             sections.append(
                 "| Metric | Source |\n"
                 "| --- | --- |\n"
-                "| Accuracy | [2, 7] |\n"
-                "| Cost | [2, 4, 5, 6, 8] |"
+                "| Accuracy 89% | [2, 7] |\n"
+                "| Cost USD 100 | [2, 4, 5, 6, 8] |"
             )
         for group in groups:
             sections.append("Evidence " * 250 + group + ".")
@@ -43,8 +44,26 @@ class ReportCitationTests(unittest.TestCase):
         self.assertIn("unapproved citations [99]", message)
         self.assertNotIn("missing sources", message)
 
-    def test_missing_group_member(self):
+    def test_optional_group_member(self):
         report = grouped_report().replace("[1, 3, 9, 10]", "[1, 3, 9]")
         valid, message = report_guardrail(SimpleNamespace(raw=report), 10)
+        self.assertTrue(valid, message)
+
+    def test_threshold_and_minimum(self):
+        for count, used, expected in [(10, 7, True), (10, 6, False), (6, 5, True),
+                                      (6, 4, False), (5, 4, False), (4, 4, True)]:
+            numbers = ", ".join(map(str, range(1, used + 1)))
+            report = re.sub(r"\[[\d, ]+\]", f"[{numbers}]", grouped_report())
+            valid, message = report_guardrail(SimpleNamespace(raw=report), count)
+            self.assertEqual(valid, expected, message)
+
+    def test_no_dates_only_or_generic_filler(self):
+        for bad in ("Punjab, India", "February 2023 to January 2024 in rural Punjab"):
+            report = grouped_report().replace("| Accuracy 89% |", f"| {bad} |")
+            valid, reason = report_guardrail(SimpleNamespace(raw=report), 10)
+            self.assertFalse(valid)
+            self.assertIn("measured outcome", reason)
+        report = grouped_report().replace("Evidence " * 8, "Identifying gaps requires further investigation. ", 1)
+        valid, reason = report_guardrail(SimpleNamespace(raw=report), 10)
         self.assertFalse(valid)
-        self.assertIn("missing sources [10]", message)
+        self.assertIn("generic gap", reason)

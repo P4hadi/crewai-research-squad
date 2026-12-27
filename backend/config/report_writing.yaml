@@ -41,11 +41,13 @@ report_writing_task:
     Evidence rules for all five sections:
     - Every paragraph must support its claims with numbered inline citations like [1] or [2].
       For multiple sources, prefer separate brackets such as [1], [2].
-      Use EVERY approved source at least once in the body. With ten approvals, cover
-      [1] through [10]. With fewer approvals use only the supplied numbers.
-      Distribute evidence across sections and the comparative table. Pair complementary
-      findings, cite each claim directly, and avoid recycling the same two or three
-      statistics in every section. Check for missing numbers before returning the draft.
+      Use only sources that substantively support claims. With six or more approvals
+      cite at least 70% rounded up, with a minimum of five distinct sources (seven of ten).
+      Below six use all approved sources. Keep original IDs, even across gaps.
+      Pair complementary findings. Never cite filler such as "identifying gaps requires
+      further investigation." Explain the specific limitation and its consequence.
+      Every Metric or Outcome table cell must report an actual measurement or comparative
+      finding, never just dates, locations or methods. Omit rows lacking outcomes.
     - Preserve the exact metric, unit, denominator, category, geography, date, and qualifiers.
       TWh measures energy generated, never capacity. GW indicates power capacity.
       A percentage for solar and wind combined belongs only to solar and wind, never to

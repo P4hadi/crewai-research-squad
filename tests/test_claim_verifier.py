@@ -36,7 +36,7 @@ def draft(claim):
     for i, heading in enumerate(REPORT_SECTIONS):
         parts.append("## " + heading)
         if i == 2:
-            parts.append("| Metric | Source |\n|---|---|\n| A | [1] |\n| B | [1] |")
+            parts.append("| Metric | Source |\n|---|---|\n| Sensitivity 91% | [1] |\n| Specificity 85% | [1] |")
             parts.append("Analysis " * 215 + "[1].")
         parts.append("Evidence " * 215 + (claim if i == 0 else "[1]."))
     return "\n\n".join(parts)
