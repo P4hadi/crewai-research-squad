@@ -44,6 +44,23 @@ class ReportCitationTests(unittest.TestCase):
         self.assertIn("unapproved citations [99]", message)
         self.assertNotIn("missing sources", message)
 
+    def test_dimensionless_outcome_and_period_feedback(self):
+        report = grouped_report().replace("| Metric | Source |", "| Dimension | Measured outcome | Scope | Source |").replace(
+            "| --- | --- |", "| --- | --- | --- | --- |").replace(
+            "| Accuracy 89% | [2, 7] |",
+            "| Historical GDP Decline | Growth rate of 1.87 | Observed deceleration ending in 2020 | [1] |").replace(
+            "| Cost USD 100 |", "| Spending | Cost USD 100 | National |")
+        for value in ("Growth rate of 1.87", "Index score of 0.84", "Ratio of 2.2", "from 8.15 to 1.87"):
+            valid, message = report_guardrail(SimpleNamespace(raw=report.replace("Growth rate of 1.87", value)), 10)
+            self.assertTrue(valid, message)
+        for value in ("FY 2025-26", "2020", "July 2026", "2026-07-09"):
+            invalid = report.replace("Historical GDP Decline | Growth rate of 1.87 | Observed deceleration ending in 2020 | [1]",
+                                     f"Timeline | {value} | National | [2]")
+            valid, message = report_guardrail(SimpleNamespace(raw=invalid), 10)
+            self.assertFalse(valid)
+            self.assertIn("contains only a date/period", message)
+            self.assertIn("omit this row", message)
+
     def test_optional_group_member(self):
         report = grouped_report().replace("[1, 3, 9, 10]", "[1, 3, 9]")
         valid, message = report_guardrail(SimpleNamespace(raw=report), 10)

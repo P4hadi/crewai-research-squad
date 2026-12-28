@@ -46,25 +46,45 @@ FILLER = re.compile(
 )
 
 
-def missing_outcome(cell: str) -> bool:
-    """A study location or collection window is not a measured outcome."""
+_YEAR = r"(?:19|20)\d{2}"
+_MONTH = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+          r"jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)")
+_PERIOD = re.compile(
+    rf"\b\d{{1,2}}[/-]\d{{1,2}}[/-]{_YEAR}\b|"
+    rf"\b(?:FY\s*)?{_YEAR}(?:\s*[-/\u2013]\s*(?:{_YEAR}|\d{{1,2}})(?:[-/]\d{{1,2}})?)?\b|"
+    rf"\b(?:\d{{1,2}}\s+)?{_MONTH}\b(?:\s+\d{{1,2}}\b)?|\bQ[1-4]\b", re.I)
+_VALUE = r"[+\-\u2212]?(?:\d+(?:\.\d+)?|\.\d+)"
+
+
+def outcome_issue(cell: str) -> str | None:
     cell = NUMERIC_CITATION.sub("", cell).strip()
-    cell = re.sub(r"\b(?:19|20)\d{2}\b", "", cell)
-    cell = re.sub(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*\s+\d{1,2}\b", "", cell, flags=re.I)
+    remaining, periods = _PERIOD.subn(" ", cell)
+    if periods and re.fullmatch(r"(?:[\W_]|between|from|to|and|through|in|ended|ending|FY)*", remaining, re.I):
+        return "contains only a date/period"
+    cell = remaining
+    if re.search(rf"\b(?:rate|index|score|ratio|coefficient|sensitivity|specificity|auc|accuracy)"
+                 rf"\s*(?:of\s+|[:=]\s*)?{_VALUE}\b|\bfrom\s+{_VALUE}\s+to\s+{_VALUE}\b", cell, re.I):
+        return None
     if re.search(r"(?i)\b\d+(?:\.\d+)?[KMBT]\b|\b(?:tens|hundreds|thousands) of (?:millions|billions)\b", cell):
-        return False
+        return None
     # Quantities can count devices, organizations or projects. Dates, sample
     # windows and locations alone do not establish an outcome.
     if re.search(r"(?i)\b\d[\d,.]*\+?\s+(?!to\b|in\b|at\b|of\b|and\b|sites?\b|locations?\b|"
                  r"months?\b|years?\b|districts?\b|states?\b|cities\b|weeks?\b)[a-z]{2,}\b", cell):
-        return False
-    return not re.search(
-        r"(?i)%|\b(?:USD|INR|EUR|GBP)\s*\d|[$\u20b9]|\d+(?:\.\d+)?\s*(?:ms|seconds?|hours?|days?|patients?|cases?|samples?|crores?|million|billion)\b|"
-        r"\b(?:increas\w*|decreas\w*|better|worse|higher|lower|outperform\w*|improv\w*|"
-        r"reduc\w*|unchanged|no difference|achieved|detected|failed|equivalent|comparable)\b|"
+        return None
+    if re.search(
+        r"(?i)\d\s*%|\b(?:USD|INR|EUR|GBP)\s*\d|[$\u20b9]\s*\d|\d+(?:\.\d+)?\s*(?:ms|seconds?|hours?|days?|patients?|cases?|samples?|crores?|million|billion)\b|"
+        r"\b(?:increased|decreased|better|worse|higher|lower|outperform(?:s|ed)?|improved|"
+        r"reduced|unchanged|no difference|equivalent|comparable)\b|"
         r"\b(?:accuracy|sensitivity|specificity|auc|score|rate|cost|n)\s*[:=]?\s*\d|^\s*\d+(?:\.\d+)?\s*$",
         cell,
-    )
+    ):
+        return None
+    return "missing a numeric metric, unit, or comparative result"
+
+
+def missing_outcome(cell: str) -> bool:
+    return outcome_issue(cell) is not None
 
 
 def report_guardrail(output, source_count: int | None = None) -> tuple[bool, Any]:
@@ -110,9 +130,11 @@ def report_guardrail(output, source_count: int | None = None) -> tuple[bool, Any
                     if re.search(r"(?i)\b(?:metrics?|outcomes?|results?)\b", label):
                         for index, row in enumerate(rows[2:], start=1):
                             value = row[col].strip() if col < len(row) else ""
-                            if missing_outcome(value):
+                            defect = outcome_issue(value)
+                            if defect:
                                 issues.append(f"Table data row {index}, {label.strip()} ({value[:80]!r}): "
-                                              "give a measured outcome or comparison. Move dates and places to Scope.")
+                                              f"{defect}. Include the full quantitative comparison or measured outcome "
+                                              "from the source, or omit this row.")
             before, _, _ = section.partition("|")
             if before.strip() and any(not citation_ids(p) for p in re.split(r"\n\s*\n", before.strip())):
                 issues.append("Cite every paragraph preceding the table.")

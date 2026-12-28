@@ -162,3 +162,16 @@ def test_release_precedes_update(monkeypatch):
     assert "year = {2026}" in main.bibtex_entry(source)
     monkeypatch.setenv("BUILD_COMMIT", "abcdef012")
     assert main.build_commit() == "abcdef012"
+
+
+@pytest.mark.parametrize("header", ["## Related papers:", "## Similar papers"])
+def test_recommendations_excluded_before_scoring(header):
+    page = f"# Study\nGrowth rate of 1.87.\n{header}\nUnrelated accuracy was 99%.\n## Limitations\nSmall sample."
+    result = search.extract_key_sentences(page, "accuracy")
+    assert "1.87" in result and "Small sample." in result
+    assert header not in result and "99%" not in result
+
+
+def test_hosted_paper_repositories_have_lower_priority():
+    for host in ("www.academia.edu", "researchgate.net"):
+        assert search.authority_rank("https://" + host) > search.authority_rank("https://example.edu")

@@ -15,3 +15,12 @@ def test_mixed_currency_separators():
     for amount in ("1,27,500", "1.27", "1.27,500"):
         _, feedback = report_guardrail(SimpleNamespace(raw=f"Rs. {amount} crore"))
         assert ("mixed decimal" in feedback) == (amount == "1.27,500")
+
+
+def test_method_descriptions_are_not_outcomes():
+    from backend.tasks.crew_tasks import outcome_issue
+
+    for method in ("Interviews and document analysis", "Method uses % change", "Field survey in rural Punjab"):
+        assert outcome_issue(method) == "missing a numeric metric, unit, or comparative result"
+    assert outcome_issue("03/07/2026") == "contains only a date/period"
+    assert outcome_issue("Outperforms the baseline on recall") is None
