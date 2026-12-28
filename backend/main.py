@@ -320,7 +320,7 @@ async def _run_research_phase_token_saver(topic: str) -> str:
             score += 2
         if any(sym in c["snippet"] for sym in ['%', 'â‚¹', 'Rs', '$', 'â‚¬']):
             score += 3
-        return -authority_rank(c["url"]), score
+        return -authority_rank(c["url"], c["title"]), score
 
     candidates.sort(key=score_candidate, reverse=True)
     # Collapse mirrors before spending crawl slots or applying the publisher cap.
@@ -472,12 +472,14 @@ def publication_year(source: dict) -> str | None:
             return match[1]
     # Study periods and forecast horizons in free text are not publication dates.
     match = re.search(
-        r"\b(?:first published|published(?: online)?|publication date)\s*[:,-]?\s*"
+        r"\b(?:released|first published|published(?: online)?|publication date)\s*[:,-]?\s*"
         r"(?:(?:in|on)\s+)?(?:(?:[A-Za-z]{3,9}|\d{1,2})[ ,/-]+){0,3}" + year + r"\b",
         source.get("snippet") or "", re.I)
     if not match:
         match = re.search(r"/" + year + r"[-/](?:0?[1-9]|1[0-2])(?:[-/]|$)",
                           urlsplit(source.get("url", "")).path)
+    if not match:
+        match = re.search(r"\bUpdated\s*:\s*" + year + r"\b", source.get("snippet") or "", re.I)
     return match[1] if match else None
 
 
@@ -493,13 +495,28 @@ def bibtex_entry(source: dict) -> str:
 
 
 def build_commit() -> str | None:
+    revision = os.getenv("BUILD_COMMIT", "")
+    if re.fullmatch(r"[a-fA-F0-9]{7,40}", revision):
+        return revision[:12]
     try:
         result = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=Path(__file__).resolve().parent,
                                 capture_output=True, text=True, check=True, timeout=2)
         return result.stdout.strip()
     except (OSError, subprocess.SubprocessError):
-        revision = os.getenv("BUILD_COMMIT", "")
-        return revision[:12] if re.fullmatch(r"[a-fA-F0-9]{7,40}", revision) else None
+        directory = Path(__file__).resolve().parent.parent / ".git"
+        try:
+            head = (directory / "HEAD").read_text().strip()
+            if head.startswith("ref: refs/"):
+                ref = head[5:]
+                path = directory / ref
+                if path.is_file():
+                    head = path.read_text().strip()
+                else:
+                    head = next((line.split()[0] for line in (directory / "packed-refs").read_text().splitlines()
+                                 if line.endswith(" " + ref)), "")
+            return head[:12] if re.fullmatch(r"[a-fA-F0-9]{40}", head) else None
+        except OSError:
+            return None
 
 
 BUILD_COMMIT = build_commit()
@@ -563,7 +580,7 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
 
                 tier_counts = {f"tier_{rank}": 0 for rank in (1, 2, 3)}
                 for source in citable_sources:
-                    tier_counts[f"tier_{authority_rank(source['url'])}"] += 1
+                    tier_counts[f"tier_{authority_rank(source['url'], source.get('title'))}"] += 1
                 verification.setdefault("diagnostics", {}).update(
                     git_commit=BUILD_COMMIT, review_status=review_metadata(verification)["review_status"],
                     source_tier_counts=tier_counts,
@@ -666,7 +683,7 @@ async def get_session(session_id: int, db: AsyncSession = Depends(get_db)):
 async def get_sources(session_id: int, db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(Source).filter(Source.session_id == session_id))
     return [
-        SourceResponse(**vars(source), authority_tier=authority_tier(source.url), target_sources=TARGET_SOURCES,
+        SourceResponse(**vars(source), authority_tier=authority_tier(source.url, source.title), target_sources=TARGET_SOURCES,
                        min_sources=MIN_SOURCES, max_sources=MAX_SOURCES)
         for source in result.scalars().all()
         if source.url and source.url.startswith(("http://", "https://"))

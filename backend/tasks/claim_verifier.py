@@ -302,16 +302,19 @@ def verify_and_repair(body: str, sources: list[dict]) -> tuple[str, dict]:
     metadata = {"provider": None, "model": None, "request_chars": 0,
                 "approx_input_tokens": 0, "error_type": None, "error_code": None, "http_status": None}
     token = _request.set(metadata)
+    initial_warnings = []
+    repair_targets = []
     stage = "review"
     try:
         evidence = {
-            i: {"url": s["url"], "tier": authority_tier(s["url"]),
+            i: {"url": s["url"], "tier": authority_tier(s["url"], s.get("title")),
                 "excerpt": s["snippet"][:WRITER_SNIPPET_CHARS]}
             for i, s in enumerate(sources, 1)
         }
         if not evidence:
             raise ValueError("No approved evidence")
         warnings = local_flags(body, evidence) + quantity_flags(body, evidence)
+        initial_warnings = warnings
         review = _review(body, evidence, warnings)
         for attempt in range(2):
             findings = [c.model_dump() for c in review.material_errors] + warnings
@@ -327,7 +330,9 @@ def verify_and_repair(body: str, sources: list[dict]) -> tuple[str, dict]:
                 break
             result["message"] = "Repair or recheck unavailable. Showing the original draft and its review."
             stage = "repair"
-            revised = _repair(body, _repair_targets(findings), evidence)
+            targets = _repair_targets(findings)
+            repair_targets = [target.model_dump() for target in targets]
+            revised = _repair(body, targets, evidence)
             stage = "recheck"
             warnings = local_flags(revised, evidence) + quantity_flags(revised, evidence)
             review = _review(revised, evidence, warnings)
@@ -337,13 +342,15 @@ def verify_and_repair(body: str, sources: list[dict]) -> tuple[str, dict]:
     finally:
         _request.reset(token)
     # Use the retained draft, including when repair or rescore failed.
-    for finding in local_flags(body, evidence) + quantity_flags(body, evidence):
+    final_warnings = local_flags(body, evidence) + quantity_flags(body, evidence)
+    for finding in final_warnings:
         if finding not in result["flagged_claims"]:
             result["flagged_claims"].append(finding)
         result["status"] = "needs_review"
     result["review_status"] = review_metadata(result)["review_status"]
     metadata.update(stage=stage, review_status=result["review_status"])
-    result["diagnostics"] = metadata
+    result["diagnostics"] = dict(metadata, initial_warnings=initial_warnings, repair_targets=repair_targets,
+                                 final_warnings=final_warnings)
     if metadata["error_type"] or metadata.get("failed_attempts"):
         logger.warning("Claim verification failure %s", json.dumps(metadata))
     return body, result

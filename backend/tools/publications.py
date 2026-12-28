@@ -35,7 +35,7 @@ def curate(candidates: list[dict], limit: int) -> list[dict]:
         if title == host:
             key = ""
         preferred = host in {"pmc.ncbi.nlm.nih.gov", "pubmed.ncbi.nlm.nih.gov", "doi.org"}
-        quality = (bool(key), preferred, -authority_rank(url), len(key))
+        quality = (bool(key), preferred, -authority_rank(url, title), len(key))
         source = dict(item, title=title, snippet=clean_snippet(snippet), publication_ids=ids)
         for index, (previous, name, rank) in enumerate(selected):
             if ids & previous["publication_ids"] or same_title(name, key):
@@ -51,11 +51,13 @@ def curate(candidates: list[dict], limit: int) -> list[dict]:
     distinct = {}
     for source, _, _ in selected:
         domain = (urlsplit(source["url"]).hostname or "").removeprefix("www.")
-        distinct.setdefault(domain, source)
+        previous = distinct.get(domain)
+        if previous is None or authority_rank(source["url"], source["title"]) < authority_rank(previous["url"], previous["title"]):
+            distinct[domain] = source
     ranked = list(distinct.values())
-    strong = sorted((item for item in ranked if authority_rank(item["url"]) <= 2),
-                    key=lambda item: authority_rank(item["url"]))
+    strong = sorted((item for item in ranked if authority_rank(item["url"], item.get("title")) <= 2),
+                    key=lambda item: authority_rank(item["url"], item.get("title")))
     # Secondary publications can cover a shortfall, but never fill spare slots.
-    secondary = [item for item in ranked if authority_rank(item["url"]) > 2]
+    secondary = [item for item in ranked if authority_rank(item["url"], item.get("title")) > 2]
     shortfall = max(0, MIN_SOURCES - len(strong))
     return (strong + secondary[:shortfall])[:min(limit, MAX_SOURCES)]

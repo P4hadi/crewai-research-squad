@@ -80,8 +80,11 @@ def rejected_destination(requested: str, result: dict) -> bool:
     return False
 
 
-def authority_rank(url: str) -> int:
+def authority_rank(url: str, title: str = "") -> int:
     host = (urlsplit(url).hostname or "").rstrip(".")
+    if (host.endswith(".edu") and re.search(r"(?:^|\.)(?:online|onlinedegrees|bootcamp)\.", host)
+            or re.match(r"^\s*\d{2,}\+?\s+.{0,70}\bstatistics\b", title or "", re.I)):
+        return 3
     if matches_domain(host, INSTITUTIONAL_DOMAINS):
         return 1
     if matches_domain(host, RESEARCH_DOMAINS):
@@ -89,9 +92,9 @@ def authority_rank(url: str) -> int:
     return 3
 
 
-def authority_tier(url: str) -> str:
+def authority_tier(url: str, title: str = "") -> str:
     return {1: "Tier 1: Institutional", 2: "Tier 2: Trade/Research",
-            3: "Tier 3: Secondary"}[authority_rank(url)]
+            3: "Tier 3: Secondary"}[authority_rank(url, title)]
 
 
 MIN_SOURCES = max(1, min(10, int(os.getenv("MIN_SOURCES", "5"))))
@@ -147,7 +150,7 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
     filename = re.compile(r"(?i)\.(?:pdf|xml|docx?|html?|aspx?|xlsx?)$")
     title = " ".join((title or "").split())
     noise = re.compile(
-        r"(?i)\b(?:ISSN|original research|press release|special issue|volume\s+\w+\s*\||"
+        r"(?i)\b(?:creative commons|cc by|terms and conditions|all rights reserved|ISSN|original research|press release|special issue|volume\s+\w+\s*\||"
         r"adv bioeng biomed sci res|review of international studies)\b|(?:\.{3,}|\u2026)(?:\s*[:|\-].*)?$"
     )
     if (not noise.search(title) and len(title) >= 12 and not generic.match(title) and not filename.search(title)
@@ -196,13 +199,21 @@ def extract_key_sentences(text: str, query: str, max_chars: int = WRITER_SNIPPET
     """Rank measured outcomes ahead of setup details, then restore reading order."""
     if max_chars <= 0:
         return ""
+    text = re.sub(r"<(h[1-6]|caption)\b[^>]*>(.*?)</\1>", lambda m: "\n# " +
+                  re.sub(r"<[^>]+>", "", m[2]).strip() + "\n", text or "", flags=re.I | re.S)
     text = clean_snippet(text)
     if len(text) <= max_chars:
         return text
     terms = {w.casefold() for w in re.findall(r"\w+", query) if len(w) > 2}
-    sentences = re.split(r"(?<=[.!?])\s+|\n+", text)
+    sentences = []
+    heading = ""
+    for line in text.splitlines():
+        if re.match(r"^(?:#{1,6} +|(?:Table|Figure) +\d+[.: -])", line, re.I):
+            heading = line
+            continue
+        sentences.extend((heading, part) for part in re.split(r"(?<=[.!?])\s+", line))
     scored = []
-    for index, sentence in enumerate(sentences):
+    for index, (heading, sentence) in enumerate(sentences):
         lower = sentence.casefold()
         score = min(9, 3 * sum(word in lower for word in terms))
         if re.search(r"\b(results?|conclusions?|findings?|outcomes?)\b", lower):
@@ -217,6 +228,8 @@ def extract_key_sentences(text: str, query: str, max_chars: int = WRITER_SNIPPET
             score += 8
         if re.search(r"\d", sentence):
             score += 2
+            if heading:
+                sentence = f"{heading}: {sentence}"
         scored.append((score, index, sentence))
 
     kept = []
