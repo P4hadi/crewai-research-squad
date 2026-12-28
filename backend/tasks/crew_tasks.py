@@ -94,8 +94,14 @@ def report_guardrail(output, source_count: int | None = None) -> tuple[bool, Any
     headings = sections[1::2]
     issues = []
     count = prose_word_count(text)
-    if not 1200 <= count <= 1500:
-        issues.append(f"Found {count} prose words. Aim for 1,380 excluding headings, table and citations.")
+    if not 950 <= count <= 1850:
+        action = "trim" if count > 1850 else "add"
+        sizes = [(heading, prose_word_count(section)) for heading, section in zip(headings, sections[2::2])
+                 if heading.strip().casefold() != "references"]
+        longest = max(sizes, key=lambda item: item[1]) if sizes else ("unsectioned body", count)
+        issues.append(f"Found {count:,} prose words (allowed 950\u20131,850). To reach the 1,300-word target, "
+                      f"{action} {abs(count - 1300):,} prose words. "
+                      f"Longest section: {longest[0]} ({longest[1]:,} prose words).")
     if tuple(headings) != REPORT_SECTIONS or not text.startswith("# "):
         issues.append("Use the five requested ## headings and stop before References.")
     if source_count is not None:
@@ -145,7 +151,7 @@ def report_guardrail(output, source_count: int | None = None) -> tuple[bool, Any
         if not paragraphs or any(not citation_ids(p) for p in paragraphs):
             issues.append(f"Add approved numeric citations to every prose paragraph in {heading}.")
     if issues:
-        return False, "Revise the whole paper. " + " ".join(issues)
+        return False, "Correct the following defects and return the complete revised paper. " + " ".join(issues)
     return True, text
 
 
@@ -208,8 +214,19 @@ class ResearchCrewTasks:
         output_file_path: str,
         source_count: int | None = None,
     ) -> Task:
+        previous_rejection = None
+
         def validate_report(output) -> tuple[bool, Any]:
-            return report_guardrail(output, source_count)
+            nonlocal previous_rejection
+            valid, feedback = report_guardrail(output, source_count)
+            if not valid:
+                draft = output.raw.strip()
+                if draft == previous_rejection:
+                    feedback = ("The last revision repeated the rejected draft verbatim. "
+                                "Rewrite the affected paragraphs or rows and check each correction "
+                                "before returning the full report. " + feedback)
+                previous_rejection = draft
+            return valid, feedback
 
         return Task(
             description=self.report_config["report_writing_task"]["description"]

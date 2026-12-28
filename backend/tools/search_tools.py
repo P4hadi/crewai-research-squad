@@ -151,6 +151,7 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
     )
     filename = re.compile(r"(?i)\.(?:pdf|xml|docx?|html?|aspx?|xlsx?)$")
     title = " ".join((title or "").split())
+    title = re.sub(r"^([^:|]+?)\s*(?::\s*\1\s*)+(?=\||:|$)", r"\1 ", title, flags=re.I).strip()
     noise = re.compile(
         r"(?i)\b(?:creative commons|cc by|terms and conditions|all rights reserved|ISSN|original research|press release|special issue|volume\s+\w+\s*\||"
         r"adv bioeng biomed sci res|review of international studies)\b|(?:\.{3,}|\u2026)(?:\s*[:|\-].*)?$"

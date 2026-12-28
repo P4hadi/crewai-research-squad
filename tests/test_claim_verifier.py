@@ -102,7 +102,7 @@ def test_guardrail_rejects_invalid_edit(monkeypatch):
     sentence = "Original [1]."
     body, result, ask = run(monkeypatch, sentence, "Evidence", [
         flagged(sentence, "Evidence", "Wrong scope"),
-        json.dumps({"replacements": ["Extra " * 240 + "[1]."]}),
+        json.dumps({"replacements": ["Extra " * 1900 + "[1]."]}),
     ])
     assert body == draft(sentence)
     assert ask.call_count == 2 and result["flagged_claims"]
