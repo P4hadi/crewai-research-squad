@@ -21,7 +21,7 @@ DEFAULT_PLANNER = "groq/openai/gpt-oss-20b"
 DEFAULT_WRITER = "gemini/gemini-3.8-flash"
 
 
-DEFAULT_WRITER_FALLBACKS = "gemini/gemini-3.5-flash-lite,groq/openai/gpt-oss-20b"
+DEFAULT_WRITER_FALLBACKS = "gemini/gemini-3.5-flash-lite,groq/llama-3.3-70b-versatile,groq/openai/gpt-oss-20b"
 T = TypeVar("T")
 
 
@@ -46,15 +46,23 @@ def _transient_reason(error: BaseException) -> str | None:
         response = getattr(error, "response", None)
         status = (getattr(error, "status_code", None) or getattr(error, "code", None)
                   or getattr(response, "status_code", None))
+        if str(status) in {"401", "403"}:
+            return None
         if str(status) in {"429", "503"}:
             return str(status)
+        message = f"{type(error).__name__} {error}"
+        if re.search(r"returned no content|none or empty response|empty (?:writer )?response|"
+                     r"writer returned no report", message, re.I):
+            return "empty response"
+        if re.search(r"\b(?:RateLimitError|rate limit exceeded|tokens per minute|TPM limit)\b", message, re.I):
+            return "rate limit"
         if str(status).isdigit() and 400 <= int(status) < 500 and int(status) != 408:
             return None
         if (isinstance(error, TimeoutError) or str(status) == "408"
                 or "timeout" in type(error).__name__.lower()):
             return "timeout"
         match = re.search(r"\b(?:503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|TIMEOUT|TIMED OUT)\b",
-                          f"{type(error).__name__} {error}", re.I)
+                          message, re.I)
         if match:
             return match.group().upper()
         error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
@@ -75,7 +83,7 @@ def with_model_fallback(role: str, primary: str, call: Callable[[str], T], *, re
                 reason = _transient_reason(exc)
                 if not reason:
                     raise
-                if attempt + 1 < attempts:
+                if attempt + 1 < attempts and reason != "empty response":
                     logger.warning("%s model %s unavailable (%s); retrying once in 5s", role, model, reason)
                     time.sleep(5)
                     continue
@@ -111,7 +119,10 @@ def writer_model() -> str:
     primary = _writer_model()
     if primary.startswith("groq/"):
         return primary if os.getenv("GROQ_API_KEY", "").strip() else DEFAULT_WRITER
-    return primary if os.getenv("GEMINI_API_KEY", "").strip() else _planner_model()
+    if os.getenv("GEMINI_API_KEY", "").strip():
+        return primary
+    available = _fallback_chain(primary)
+    return available[0] if available else _planner_model()
 
 
 def log_provider_split() -> None:
@@ -142,7 +153,8 @@ def get_writer_llm(model: str | None = None) -> LLM:
     if model.startswith("gemini/"):
         return LLM(model=model, api_key=os.environ["GEMINI_API_KEY"].strip(), max_tokens=4096,
                    client_params={"http_options": {"retry_options": {"attempts": 1}}})
-    return LLM(model=model, api_key=os.environ["GROQ_API_KEY"].strip(), max_tokens=4096,
+    options = {"reasoning_effort": "low"} if model == "groq/openai/gpt-oss-20b" else {}
+    return LLM(model=model, api_key=os.environ["GROQ_API_KEY"].strip(), max_tokens=4096, **options,
                temperature=0.3, num_retries=0)
 
 

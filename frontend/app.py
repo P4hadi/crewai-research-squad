@@ -286,9 +286,10 @@ else:
         if not sources:
             st.error("⚠️ No sources found. The search returned zero valid results. Please try a different topic.")
         else:
-            target = sources[0].get("target_sources", 10)
+            minimum = sources[0].get("min_sources", 5)
+            maximum = sources[0].get("max_sources", 10)
             stronger = sum(s.get("authority_tier", "").startswith(("Tier 1", "Tier 2")) for s in sources)
-            st.caption(f"{len(sources)} sources found / Target {target} / {stronger} institutional or trade/research")
+            st.caption(f"{len(sources)} curated sources, including {stronger} institutional or research sources")
             approved_ids = []
             for s in sources:
                 tier = s.get("authority_tier", "Tier 3: Secondary")
@@ -297,7 +298,11 @@ else:
                 if st.checkbox(label, value=True, key=s['id']):
                     approved_ids.append(s['id'])
 
-            st.caption("🎓 Academic/Gov | 🏛️ Trusted Publisher | 🌐 Wikipedia")
+            st.markdown(f"**Selected {len(approved_ids)} of {minimum}\u2013{maximum} target sources**")
+            if 0 < len(approved_ids) < minimum:
+                st.caption("With a smaller selection the Writer must cite every approved source.")
+            elif len(approved_ids) > maximum:
+                st.warning(f"Choose at most {maximum} sources.")
 
             st.write("---")
             special_instructions = st.text_area(
@@ -308,17 +313,21 @@ else:
 
             c1, c2 = st.columns(2)
             with c1:
-                if st.button("🚀 Finalize & Synthesize", use_container_width=True):
-                    requests.post(
+                if st.button("🚀 Finalize & Synthesize", use_container_width=True,
+                             disabled=not 1 <= len(approved_ids) <= maximum):
+                    approval = requests.post(
                         f"{BACKEND_URL}/sessions/{session_id}/approve",
                         json={
                             "approved_source_ids": approved_ids,
-                            "rejected_source_ids": [],
+                            "rejected_source_ids": [s["id"] for s in sources if s["id"] not in approved_ids],
                             "special_instructions": special_instructions if special_instructions.strip() else None
                         },
                         timeout=10
                     )
-                    st.rerun()
+                    if approval.ok:
+                        st.rerun()
+                    else:
+                        st.error(f"Source approval failed (HTTP {approval.status_code}).")
             with c2:
                 if st.button("🔄 Reload / Search Different Sources", use_container_width=True):
                     requests.post(f"{BACKEND_URL}/sessions/{session_id}/reload", timeout=10)

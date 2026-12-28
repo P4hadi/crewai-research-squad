@@ -6,6 +6,8 @@ from typing import Any, Dict
 import yaml
 from crewai import Agent, Task
 
+from backend.tools.search_tools import MIN_SOURCES, MAX_SOURCES
+
 
 def load_yaml_config(file_path: Path) -> Dict[str, Any]:
     with open(file_path, "r", encoding="utf-8") as f:
@@ -80,9 +82,12 @@ def report_guardrail(output, source_count: int | None = None) -> tuple[bool, Any
         approved = set(range(1, source_count + 1))
         body = re.split(r"(?im)^#{2,3}\s+References\b", text, maxsplit=1)[0]
         cited = citation_ids(body)
-        # Round 70% up using integers so a borderline value cannot round down.
-        required = min(source_count, max(5, (7 * source_count + 9) // 10))
-        if len(cited & approved) < required:
+        required = min(source_count, MIN_SOURCES)
+        if len(cited) > MAX_SOURCES:
+            issues.append(f"Cite at most {MAX_SOURCES} distinct approved sources.")
+        if not source_count:
+            issues.append("Approve at least one source before writing.")
+        elif len(cited & approved) < required:
             issues.append(f"Cite at least {required} distinct approved sources with substantive evidence.")
         if cited - approved:
             issues.append(f"Remove unapproved citations {sorted(cited - approved)}.")
@@ -98,7 +103,7 @@ def report_guardrail(output, source_count: int | None = None) -> tuple[bool, Any
                     if line.strip().startswith("|")]
             if len(rows) < 4 or rows[0][-1].strip().lower() != "source":
                 issues.append("Include a comparison table with a final Source column and two or more data rows.")
-            elif any(not citation_ids(row[-1]) for row in rows[2:]):
+            elif any(len(row) != len(rows[0]) or not citation_ids(row[-1]) for row in rows[2:]):
                 issues.append("Cite the Source cell of each comparison row.")
             if rows:
                 for col, label in enumerate(rows[0]):
@@ -108,6 +113,9 @@ def report_guardrail(output, source_count: int | None = None) -> tuple[bool, Any
                             if missing_outcome(value):
                                 issues.append(f"Table data row {index}, {label.strip()} ({value[:80]!r}): "
                                               "give a measured outcome or comparison. Move dates and places to Scope.")
+            before, _, _ = section.partition("|")
+            if before.strip() and any(not citation_ids(p) for p in re.split(r"\n\s*\n", before.strip())):
+                issues.append("Cite every paragraph preceding the table.")
             section = section.rsplit("|", 1)[-1]
         paragraphs = [p for p in re.split(r"\n\s*\n", section.strip()) if p.strip()]
         if heading == REPORT_SECTIONS[2] and len(paragraphs) not in (2, 3):
@@ -182,7 +190,9 @@ class ResearchCrewTasks:
             return report_guardrail(output, source_count)
 
         return Task(
-            description=self.report_config["report_writing_task"]["description"],
+            description=self.report_config["report_writing_task"]["description"]
+                        .replace("{minimum_sources}", str(MIN_SOURCES))
+                        .replace("{maximum_sources}", str(MAX_SOURCES)),
             expected_output=self.report_config["report_writing_task"]["expected_output"],
             agent=agent,
             guardrail=validate_report,

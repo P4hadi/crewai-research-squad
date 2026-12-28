@@ -37,6 +37,8 @@ from backend.tools.search_tools import (
     clean_snippet,
     LAST_RESORT_DOMAINS,
     matches_domain,
+    MIN_SOURCES,
+    MAX_SOURCES,
     WRITER_SNIPPET_CHARS,
     apify_session,
     enrich_snippet,
@@ -59,7 +61,7 @@ from dotenv import load_dotenv
 logger = logging.getLogger(__name__)
 
 load_dotenv()
-TARGET_SOURCES = max(1, int(os.getenv("TARGET_SOURCES", "10")))
+TARGET_SOURCES = min(MAX_SOURCES, max(MIN_SOURCES, int(os.getenv("TARGET_SOURCES", "10"))))
 TOKEN_SAVER_MODE = os.getenv("TOKEN_SAVER_MODE", "true").lower() == "true"
 
 
@@ -423,6 +425,40 @@ def _parse_planner_queries(raw: str, topic: str) -> list[str]:
     return deduped[:5]
 
 
+GROQ_EVIDENCE_TOKENS = 2300
+
+
+def writer_evidence(sources: list[dict], model: str) -> str:
+    """Budget the entire Groq evidence block without altering approval snapshots."""
+    if not sources:
+        return "No citable sources with real URLs were approved."
+
+    def render(limit: int, compact: bool) -> str:
+        rows = []
+        for source in sources:
+            title = source["title"][:120] if compact else source["title"]
+            # Python owns the final URLs. Do not spend Groq tokens on long query strings.
+            url = "" if compact else f"\n    URL: {source['url']}"
+            rows.append(f"[{source['citation_num']}] **{title}**{url}\n"
+                        f"    Snippet: {source['snippet'][:limit]}")
+        return "\n".join(rows)
+
+    if not model.startswith("groq/"):
+        return render(WRITER_SNIPPET_CHARS, False)
+
+    # LiteLLM's local counter is an estimate across model families. Share the
+    # budget evenly so that late IDs still have evidence after a fallback.
+    low, high = 0, WRITER_SNIPPET_CHARS
+    while low < high:
+        mid = (low + high + 1) // 2
+        block = render(mid, True)
+        if litellm.token_counter(model="gpt-4", text=block) <= GROQ_EVIDENCE_TOKENS:
+            low = mid
+        else:
+            high = mid - 1
+    return render(low, True)
+
+
 async def run_writing_phase_task(session_id: int, topic: str, approved_sources_data: list, special_instructions: str | None = None):
     async with AsyncSessionLocal() as db:
         try:
@@ -444,27 +480,23 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
                     s["snippet"] = clean_snippet(s["snippet"])
                     citable_sources.append(s)
 
-            sources_str = "\n".join([
-                f"[{s['citation_num']}] **{s['title']}**\n    URL: {s['url']}\n    Snippet: {s.get('snippet', '')[:WRITER_SNIPPET_CHARS]}"
-                for s in citable_sources
-            ]) or "No citable sources with real URLs were approved."
-
-            def write_report(model: str):
-                return crew.run_writing_phase(
-                    topic, sources_str, output_file, special_instructions,
+            def write_report(model: str) -> str:
+                draft = crew.run_writing_phase(
+                    topic, writer_evidence(citable_sources, model), output_file, special_instructions,
                     source_count=len(citable_sources), model=model,
                 )
+                if isinstance(draft, str):
+                    text = draft
+                else:
+                    text = getattr(draft, "raw", None) or getattr(draft, "raw_output", None)
+                if not text or not text.strip(" \t\r\n`"):
+                    raise ValueError("Writer returned no content")
+                return text
 
-            writing_output = await asyncio.to_thread(
+            content = await asyncio.to_thread(
                 with_model_fallback, "Writer", writer_model(), write_report, retry=True
             )
-            # A revision can reuse a session ID. The previous file may still
-            # exist even when CrewAI returned a new, validated draft.
-            if isinstance(writing_output, str):
-                content = writing_output
-            else:
-                content = getattr(writing_output, "raw", None) or getattr(writing_output, "raw_output", None)
-            if content and content.strip():
+            if content.strip():
                 # Clean markdown: strip leading/trailing fences or whitespace
                 content = content.strip()
                 content = re.sub(r'^```(?:markdown)?\s*', '', content)
@@ -598,7 +630,8 @@ async def get_session(session_id: int, db: AsyncSession = Depends(get_db)):
 async def get_sources(session_id: int, db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(Source).filter(Source.session_id == session_id))
     return [
-        SourceResponse(**vars(source), authority_tier=authority_tier(source.url), target_sources=TARGET_SOURCES)
+        SourceResponse(**vars(source), authority_tier=authority_tier(source.url), target_sources=TARGET_SOURCES,
+                       min_sources=MIN_SOURCES, max_sources=MAX_SOURCES)
         for source in result.scalars().all()
         if source.url and source.url.startswith(("http://", "https://"))
     ]
@@ -655,24 +688,30 @@ async def reload_session(session_id: int, background_tasks: BackgroundTasks, db:
 
 @app.post("/sessions/{session_id}/approve")
 async def approve_sources(session_id: int, data: SourceApprove, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db)):
-    approved_sources_data = []
-    for sid in data.approved_source_ids:
-        source = await db.get(Source, sid)
-        if source:
-            source.status = "approved"
-            approved_sources_data.append({
-                "title": source.title,
-                "snippet": source.snippet,
-                "url": source.url
-            })
-    for sid in data.rejected_source_ids:
-        source = await db.get(Source, sid)
-        if source:
-            source.status = "rejected"
-
+    ids = list(dict.fromkeys(data.approved_source_ids))
+    if not 1 <= len(ids) <= MAX_SOURCES or set(ids).intersection(data.rejected_source_ids):
+        raise HTTPException(status_code=422, detail=f"Select 1 to {MAX_SOURCES} distinct sources without conflicts.")
     session = await db.get(ResearchSession, session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
+
+    approved_sources_data = []
+    # Reject foreign IDs before mutating the approval state.
+    selected = set(ids)
+    rows = {}
+    for sid in dict.fromkeys(ids + data.rejected_source_ids):
+        source = await db.get(Source, sid)
+        if source is None or source.session_id != session_id:
+            raise HTTPException(status_code=422, detail="Invalid source for this session")
+        rows[sid] = source
+    for sid, source in rows.items():
+        source.status = "approved" if sid in selected else "rejected"
+        if sid in selected:
+            approved_sources_data.append({
+                "title": source.title,
+                "snippet": source.snippet,
+                "url": source.url,
+            })
 
     session.status = "writing"
     session.claim_verification = None

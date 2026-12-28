@@ -24,6 +24,7 @@ LAST_RESORT_DOMAINS = {
     "visionias.in", "insightsonindia.com", "byjus.com", "testbook.com", "substack.com",
 }
 DEFAULT_BLOCKED_DOMAINS = LAST_RESORT_DOMAINS | {
+    "scribehow.com", "wifitalents.com", "absorb.md", "wikipedia.org", "wikihow.com",
     "instagram.com", "facebook.com", "tiktok.com", "pinterest.com",
     "quora.com", "x.com", "twitter.com", "reddit.com", "youtube.com",
     "medium.com", "blogspot.com", "wordpress.com", "swiftorial.com",
@@ -58,6 +59,8 @@ def authority_tier(url: str) -> str:
             3: "Tier 3: Secondary"}[authority_rank(url)]
 
 
+MIN_SOURCES = max(1, min(10, int(os.getenv("MIN_SOURCES", "5"))))
+MAX_SOURCES = max(MIN_SOURCES, min(10, int(os.getenv("MAX_SOURCES", "10"))))
 WRITER_SNIPPET_CHARS = 1000
 
 
