@@ -82,6 +82,8 @@ def rejected_destination(requested: str, result: dict) -> bool:
 
 def authority_rank(url: str, title: str = "") -> int:
     host = (urlsplit(url).hostname or "").rstrip(".")
+    if matches_domain(host, {"academia.edu", "researchgate.net"}):
+        return 3
     if (host.endswith(".edu") and re.search(r"(?:^|\.)(?:online|onlinedegrees|bootcamp)\.", host)
             or re.match(r"^\s*\d{2,}\+?\s+.{0,70}\bstatistics\b", title or "", re.I)):
         return 3
@@ -195,13 +197,29 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
     return parsed.hostname or "Verified Source"
 
 
+def _without_recommendations(text: str) -> str:
+    lines = []
+    skip_level = 0
+    for line in text.splitlines():
+        heading = re.match(r"^\s*(#{1,6})\s+", line)
+        if re.fullmatch(r"\s*(?:#{1,6}\s*)?(?:\*{1,2})?(?:related|similar)\s+papers"
+                        r"\s*:?(?:\*{1,2})?\s*:?\s*", line, re.I):
+            skip_level = len(heading[1]) if heading else 6
+            continue
+        if skip_level and heading and len(heading[1]) <= skip_level:
+            skip_level = 0
+        if not skip_level:
+            lines.append(line)
+    return "\n".join(lines)
+
+
 def extract_key_sentences(text: str, query: str, max_chars: int = WRITER_SNIPPET_CHARS) -> str:
     """Rank measured outcomes ahead of setup details, then restore reading order."""
     if max_chars <= 0:
         return ""
-    text = re.sub(r"<(h[1-6]|caption)\b[^>]*>(.*?)</\1>", lambda m: "\n# " +
+    text = re.sub(r"<(h[1-6]|caption)\b[^>]*>(.*?)</\1>", lambda m: "\n" + ("#" * int(m[1][1]) if m[1].lower().startswith("h") else "#") + " " +
                   re.sub(r"<[^>]+>", "", m[2]).strip() + "\n", text or "", flags=re.I | re.S)
-    text = clean_snippet(text)
+    text = clean_snippet(_without_recommendations(text))
     if len(text) <= max_chars:
         return text
     terms = {w.casefold() for w in re.findall(r"\w+", query) if len(w) > 2}
