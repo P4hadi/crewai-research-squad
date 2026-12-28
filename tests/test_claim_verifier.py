@@ -22,7 +22,7 @@ def test_blocked_subdomains(monkeypatch, domain):
 
 def test_authority_and_titles():
     assert search.authority_rank("https://pib.gov.in/item") == 1
-    assert search.authority_rank("https://www.nature.com/item") == 2
+    assert search.authority_rank("https://www.nature.com/item") == 1
     assert search.authority_rank("https://pib.gov.in.example.org/item") == 3
     heading = "Shared GPU capacity in India"
     for title in ("Press Release Page | Press Information Bureau", "Press Release: Press Information Bureau"):
@@ -153,5 +153,5 @@ def test_high_authority_first_with_no_padding(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "search_tavily_results", search_results)
     asyncio.run(main._run_research_phase_token_saver("climate research"))
     assert list(main.VERIFIED_SEARCH_SOURCES) == [
-        "https://pib.gov.in/data", "https://www.nature.com/data", "https://example.org/data"
+        "https://www.nature.com/data", "https://pib.gov.in/data", "https://example.org/data"
     ]

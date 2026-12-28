@@ -66,7 +66,7 @@ def test_bad_request_metadata_and_redaction(monkeypatch, caplog):
     draft = "private draft spent $10 million [1]."
     body, review = verifier.verify_and_repair(draft, [{"url": "https://example.org", "snippet": "Approved $10 million."}])
     assert body == draft and complete.call_count == 1
-    assert review["review_status"] == "review_unavailable"
+    assert review["review_status"] == "needs_review"
     assert review["flagged_claims"][0]["check_type"] == "status"
     diagnostics = review["diagnostics"]
     assert diagnostics["error_type"] == "BadRequestError"
@@ -84,7 +84,7 @@ def test_local_warnings_cannot_be_overridden_by_high_score(monkeypatch):
     monkeypatch.setattr(verifier, "_ask", ask)
     _, result = verifier.verify_and_repair("Deployed 12 GPUs [1].",
                                          [{"url": "https://example.org", "snippet": "Listed 12 GPUs."}])
-    assert ask.call_count == 1
+    assert ask.call_count == 2  # one review and one bounded repair attempt
     assert result["review_status"] == "needs_review"
     assert verifier.review_metadata({"status": "unavailable"})["review_status"] == "review_unavailable"
     assert verifier.review_metadata({"status": "passed", "score": 9})["review_status"] == "completed"

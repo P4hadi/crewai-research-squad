@@ -31,6 +31,7 @@ class Source(Base):
     title = Column(String)
     url = Column(String)
     snippet = Column(Text)
+    publication_year = Column(String(4), nullable=True)
     status = Column(String, default="pending")
 
 class Article(Base):
@@ -61,3 +62,7 @@ async def init_db():
         columns = await conn.execute(text("PRAGMA table_info(sessions)"))
         if "claim_verification" not in {row[1] for row in columns}:
             await conn.execute(text("ALTER TABLE sessions ADD COLUMN claim_verification JSON"))
+
+        source_columns = await conn.execute(text("PRAGMA table_info(sources)"))
+        if "publication_year" not in {row[1] for row in source_columns}:
+            await conn.execute(text("ALTER TABLE sources ADD COLUMN publication_year VARCHAR(4)"))
