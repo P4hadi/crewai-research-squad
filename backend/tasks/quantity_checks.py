@@ -16,7 +16,7 @@ _NUMBER = re.compile(
     r"GPU[ -]?hours?\b|GPUs?\b|chips?\b|parameters?\b|rupees?\b|USD\b|INR\b))?", re.I)
 _OPERATORS = {
     "no less than": ">=", "not less than": ">=", "no more than": "<=", "not greater than": "<=",
-    "less than": "<", "below": "<", "up to": "<=", "at most": "<=",
+    "over": ">", "exceeding": ">", "less than": "<", "below": "<", "up to": "<=", "at most": "<=",
     "greater than": ">", "more than": ">", "above": ">", "at least": ">=",
     "\u2264": "<=", "\u2265": ">=",
 }
@@ -25,7 +25,7 @@ _BOUND = re.compile(r"(?:<=|>=|<|>|\u2264|\u2265|\b(?:" +
 _FUTURE = re.compile(r"\b(?:expect\w*|forecast\w*|projected|projecting|targets?|targeted|targeting|"
                      r"planned|plans?|aims?|anticipated|estimated to|will|would|could|by end|proposed|proposes|scheduled)\b", re.I)
 _REAL = re.compile(r"\b(?:completed|achieved|deployed|spent|delivered|installed|produced|assembled|"
-                   r"tested|reached|reaching|realized|actual|operational|recorded|observed|launched)\b", re.I)
+                   r"tested|reached|reaching|realized|actual|recorded|observed|launched)\b", re.I)
 _MONTH = re.compile(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b(?=\s+(?:\d{1,2}(?:st|nd|rd|th)?,?\s+)?(?:19|20)\d{2})", re.I)
 
 
@@ -80,9 +80,11 @@ def _clause(q):
     # Do not transfer a later target to a measured value earlier in a sentence.
     before, after = q.context[:q.position], q.context[q.position:]
     boundary = r";| [\u2014\u2013] |,\s+(?:which|introducing)|\s+\|\s+|,\s+(?:with|while|alongside|but|though|accessible)|\band (?:introduced|announced|plans?|expects?)\b"
+    boundary += r"|\b(?:and|but|while|whereas)\s+(?=(?:\w+\s+){0,2}(?:observed|reported|recorded|projected|forecast|expected|plans?|targets?)\b)"
     left = re.split(boundary, before, flags=re.I)[-1]
     # "from a target to the observed figure" describes a transition.
     left = re.sub(r"(?i)from .{0,45}\btargets? to ", "", left)
+    left = re.split(r",\s*(?:and\s+)?(?=(?:the |a |an )?\w+ (?:was|were|is|are|listed|recorded|observed))", left, flags=re.I)[-1]
     return left + re.split(boundary, after, flags=re.I)[0]
 
 
@@ -90,13 +92,13 @@ def _status_issue(claim, source):
     if _FUTURE.search(claim) or re.search(
             r"\b(?:commitments?|projections?|unconfirmed|not|never|lacked formal confirmation)\b", claim, re.I):
         return False
-    if _FUTURE.search(source):
+    if re.search(r"\b(?:expect(?:ed|s)?|forecast\w*|project(?:ed|ions?)|planned|targets?|targeted|anticipated|aims?|by (?:19|20)\d{2})\b", source, re.I):
         return bool(_REAL.search(claim) or "|" in claim)
     return bool(
         re.search(r"\b(?:approved|sanctioned|allocated|budgeted|outlay)\b", source, re.I)
         and re.search(r"\b(?:spent|expenditure|disbursed|paid|spent on)\b", claim, re.I)
         or re.search(r"\b(?:listed|empanelled|empaneled|registered (?:units|devices|chips)|committed)\b", source, re.I)
-        and re.search(r"\b(?:deployed|deployments|operational|installed|activated)\b", claim, re.I)
+        and re.search(r"\b(?:deployed|deployments|(?:became|are|were|now) operational|installed|activated)\b", claim, re.I)
     )
 
 
@@ -121,6 +123,8 @@ def _compare(q, candidates):
     same = [(i, v) for i, v in candidates if v.total == q.total and
             (v.unit == q.unit or not q.unit or not v.unit)]
     if same:
+        if not q.comparator and all(v.comparator for _, v in same):
+            return "dropped_bound", same[0], "Exact value replaces a cited bound"
         if all(_incompatible(q, v) for _, v in same):
             return "comparator", same[0], "Opposite bounds on cited measurement"
         if q.unit == "year":
@@ -192,7 +196,8 @@ def _document_conflicts(rows, prose, evidence):
         metric_words = _label_words(metric) - {"value", "result", "results", "performance"}
         for statement, ids in prose:
             shared = sorted(row_ids & ids)
-            if not shared or row.unit != statement.unit or not _incompatible(row, statement):
+            dropped = row.total == statement.total and bool(row.comparator) != bool(statement.comparator)
+            if not shared or row.unit != statement.unit or not (dropped or _incompatible(row, statement)):
                 continue
             words = _label_words(_clause(statement))
             if entity and not entity.issubset(words):
@@ -209,7 +214,7 @@ def _document_conflicts(rows, prose, evidence):
             # Target the prose instead when the cited evidence supports the table.
             cited = [(i, v) for i in shared for v in _measures(evidence[i]["excerpt"])
                      if v.unit == row.unit and v.total == row.total and v.comparator]
-            target = row
+            target = statement if dropped and row.comparator else row
             if cited and all(_incompatible(statement, v) for _, v in cited):
                 source, _ = cited[0]
                 target = statement
@@ -250,8 +255,22 @@ def quantity_flags(body: str, evidence: dict) -> list[dict]:
                                       evidence_excerpt=excerpt, issue=issue, check_type=kind))
                     seen.add((kind, source, issue))
 
-            for q in _measures(sentence):
-                if q.comparator:
+            measures = list(_measures(sentence))
+            forecasts = []
+            for q in measures:
+                if q.unit in {"USD", "INR"}:
+                    tail = sentence[q.position + len(q.raw):]
+                    deadline = re.match(r"\s*(?:annually|per year)?\s*(?:by|in)\s+((?:19|20)\d{2})", tail, re.I)
+                    if deadline:
+                        forecasts.append((q, int(deadline[1])))
+            independent = re.search(r"\b(?:alternative|independent|competing) (?:model|forecast|scenario|estimate)", sentence, re.I)
+            if not independent and re.search(r"\b(?:expansion|growth|rises?|rising|increase[sd]?)\b", sentence, re.I):
+                for (first, year), (last, later) in zip(forecasts, forecasts[1:]):
+                    if first.unit == last.unit and later > year and last.total < first.total:
+                        flag("forecast_path", ids[0], evidence[ids[0]]["excerpt"],
+                             f"Decline from {first.raw} in {year} to {last.raw} in {later} described as growth.")
+            for q in measures:
+                if q.unit != "year":
                     if table:
                         rows.append((q, set(ids), header))
                     else:

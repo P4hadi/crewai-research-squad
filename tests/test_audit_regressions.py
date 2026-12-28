@@ -43,6 +43,8 @@ def test_comparator_reaches_one_repair_and_final_review(monkeypatch, fixed):
     # Isolate quantitative review from the report's independent word-count guardrail.
     monkeypatch.setattr(claim_verifier, "report_guardrail", lambda draft, _: (True, draft.raw))
     body, review = claim_verifier.verify_and_repair(BODY, [{"url": "https://example.edu", "snippet": EVIDENCE}])
+    assert review["diagnostics"]["initial_warnings"]
+    assert bool(review["diagnostics"]["final_warnings"]) != fixed
     edit, = ask.call_args_list[1].args[2]["edits"]
     assert edit["sentence"] == ROW and edit["excerpts"] == {1: EVIDENCE}
     assert "prose greater than 95%, table <95%" in edit["issue"]
@@ -129,3 +131,34 @@ def test_crawl_redirect_stays_excluded_during_refill(monkeypatch, tmp_path, dest
         assert [s.url for s in chosen] == [keep]
         assert chosen[0].publication_year == "2018"
         assert url not in dossier
+
+
+def test_observed_listings_and_bound_dropped_from_table():
+    text = "The 2,122 listings across >70 sites indicated operational acceleration of 117% [1]."
+    excerpt = "Sites listed 2,122 victims across more than 70 sites, 117% above Q1 2024."
+    assert not quantity_flags(text, {1: {"excerpt": excerpt}})
+    row = "| Arrests | 47 overseas suspects | [1] |"
+    findings = quantity_flags(row, {1: {"excerpt": "Over 47 overseas suspects were arrested."}})
+    assert findings[0]["check_type"] == "dropped_bound"
+
+
+def test_forecast_growth_contradiction():
+    claim = "Costs rise to $13.82T by 2028 before reaching $12.2T by 2031, implying annual growth [1]."
+    assert any(f["check_type"] == "forecast_path" for f in quantity_flags(claim, {1: {"excerpt": claim}}))
+
+
+def test_heading_license_and_authority():
+    text = "## Board responsibility\nConstruction 24%\n" + "Unrelated background. " * 20
+    assert "Board responsibility: Construction 24%" in search.extract_key_sentences(text, "", 65)
+    assert search.clean_title("The terms and conditions of the Creative Commons Attribution (CC BY)",
+                              "https://example.org/cm311.pdf", "# Extended Evaluation of Cybersecurity Tools") == "Extended Evaluation of Cybersecurity Tools"
+    assert search.authority_rank("https://onlinedegrees.example.edu/study") == 3
+    assert search.authority_rank("https://example.edu", "47 Cybersecurity Statistics and Facts") == 3
+
+
+def test_release_precedes_update(monkeypatch):
+    source = {"url": "https://example.org/release", "citation_num": 1, "title": "Report",
+              "snippet": "Updated: 2027-01-02. Released: 2026-07-09"}
+    assert "year = {2026}" in main.bibtex_entry(source)
+    monkeypatch.setenv("BUILD_COMMIT", "abcdef012")
+    assert main.build_commit() == "abcdef012"

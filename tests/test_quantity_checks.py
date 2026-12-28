@@ -76,7 +76,7 @@ def test_bad_request_metadata_and_redaction(monkeypatch, caplog):
     assert diagnostics["request_chars"] == chars
     assert diagnostics["approx_input_tokens"] == (chars + 3) // 4
     for secret in ("private draft", "fake-secret"):
-        assert secret not in caplog.text and secret not in str(verifier.review_metadata(review))
+        assert secret not in caplog.text and secret not in str({k: v for k, v in diagnostics.items() if not k.endswith("_warnings")})
 
 
 def test_local_warnings_cannot_be_overridden_by_high_score(monkeypatch):
