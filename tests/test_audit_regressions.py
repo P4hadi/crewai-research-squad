@@ -175,3 +175,8 @@ def test_recommendations_excluded_before_scoring(header):
 def test_hosted_paper_repositories_have_lower_priority():
     for host in ("www.academia.edu", "researchgate.net"):
         assert search.authority_rank("https://" + host) > search.authority_rank("https://example.edu")
+
+
+def test_duplicate_title_prefix():
+    assert search.clean_title("Factsheet Details:Factsheet Details | PIB", "https://pib.gov.in/") == "Factsheet Details | PIB"
+    assert search.clean_title("Economic outlook: Forecast assumptions", "https://example.org") == "Economic outlook: Forecast assumptions"

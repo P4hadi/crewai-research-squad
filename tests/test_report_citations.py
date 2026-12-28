@@ -61,6 +61,19 @@ class ReportCitationTests(unittest.TestCase):
             self.assertIn("contains only a date/period", message)
             self.assertIn("omit this row", message)
 
+    def test_word_count_tolerance_and_actionable_feedback(self):
+        for count in (949, 950, 1501, 1850, 1851):
+            # Vary the abstract independently so the longest section is known.
+            report = grouped_report().replace("Evidence " * 250, "Evidence " * 100)
+            report = report.replace("## Abstract\n\n", "## Abstract\n\n" + "Added " * (count - 600))
+            self.assertEqual(prose_word_count(report), count)
+            valid, message = report_guardrail(SimpleNamespace(raw=report), 10)
+            self.assertEqual(valid, 950 <= count <= 1850, message)
+            if not valid:
+                self.assertIn("1,300-word target", message)
+                self.assertIn("add 351" if count == 949 else "trim 551", message)
+                self.assertIn("Longest section: Abstract", message)
+
     def test_optional_group_member(self):
         report = grouped_report().replace("[1, 3, 9, 10]", "[1, 3, 9]")
         valid, message = report_guardrail(SimpleNamespace(raw=report), 10)
@@ -92,3 +105,22 @@ class ReportCitationTests(unittest.TestCase):
         valid, reason = report_guardrail(SimpleNamespace(raw=report), 10)
         self.assertFalse(valid)
         self.assertIn("generic gap", reason)
+
+def test_writer_retry_receives_feedback_and_repeated_draft(tmp_path):
+    from pathlib import Path
+    from unittest.mock import Mock
+    from crewai.tasks.task_output import TaskOutput
+    from backend.tasks.crew_tasks import ResearchCrewTasks
+
+    factory = ResearchCrewTasks(Path(__file__).resolve().parents[1] / "backend/config")
+    task = factory.report_writing_task(None, str(tmp_path / "draft.md"), 10)
+    valid = grouped_report()
+    too_long = valid + " Added" * 351
+    original = TaskOutput(description="Write report", expected_output="Paper", raw=too_long, agent="Writer")
+    agent = Mock(role="Writer", verbose=False, last_messages=[])
+    agent.execute_task.side_effect = [too_long, valid]
+    result = task._invoke_guardrail_function(original, agent, [], task.guardrail)
+    assert result.raw == valid
+    first, second = [call.kwargs["context"] for call in agent.execute_task.call_args_list]
+    assert "trim 551" in first and too_long in first
+    assert "repeated the rejected draft verbatim" in second and "trim 551" in second
