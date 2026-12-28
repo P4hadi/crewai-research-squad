@@ -4,6 +4,7 @@ import re
 from difflib import SequenceMatcher
 from urllib.parse import urlsplit
 
+from .search_tools import DEFAULT_BLOCKED_DOMAINS, MAX_SOURCES, MIN_SOURCES, matches_domain
 from .search_tools import authority_rank, clean_snippet, clean_title, publication_ids
 
 
@@ -25,6 +26,8 @@ def curate(candidates: list[dict], limit: int) -> list[dict]:
     for item in candidates:
         url = item["url"]
         host = urlsplit(url).hostname or ""
+        if matches_domain(host.rstrip("."), DEFAULT_BLOCKED_DOMAINS):
+            continue
         snippet = item.get("snippet") or ""
         title = clean_title(item.get("title"), url, snippet)
         ids = publication_ids(url, snippet) | set(item.get("publication_ids", ()))
@@ -49,4 +52,9 @@ def curate(candidates: list[dict], limit: int) -> list[dict]:
     for source, _, _ in selected:
         domain = (urlsplit(source["url"]).hostname or "").removeprefix("www.")
         distinct.setdefault(domain, source)
-    return list(distinct.values())[:limit]
+    ranked = list(distinct.values())
+    strong = [item for item in ranked if authority_rank(item["url"]) <= 2]
+    # Secondary publications can cover a shortfall, but never fill spare slots.
+    secondary = [item for item in ranked if authority_rank(item["url"]) > 2]
+    shortfall = max(0, MIN_SOURCES - len(strong))
+    return (strong + secondary[:shortfall])[:min(limit, MAX_SOURCES)]

@@ -9,6 +9,8 @@ class SessionCreate(BaseModel):
 class SourceResponse(BaseModel):
     authority_tier: str
     target_sources: int
+    min_sources: int = 5
+    max_sources: int = 10
     id: int
     title: str
     url: str

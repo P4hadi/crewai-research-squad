@@ -129,3 +129,19 @@ def test_writer_exports_only_cited_approvals(monkeypatch, tmp_path):
     for n, old in enumerate([10, 3, 1, 2, 4, 6, 7, 9], 1):
         assert f"{n}. [Clinical evidence {old}](https://example.edu/paper/{old})" in refs
         assert f"https://example.edu/paper/{old}" in bib
+
+
+def test_source_range_prioritizes_quality_without_filling_spare_slots():
+    titles = ["Photosynthesis", "Bridge safety", "Rural literacy", "Tax policy",
+              "Ocean currents", "Supply networks", "Power grids", "Child health",
+              "Housing supply", "Battery storage", "Air pollution"]
+    primary = [paper(f"https://institute{i}.edu/paper", title) for i, title in enumerate(titles)]
+    extras = [paper(f"https://news{i}.org/story", title) for i, title in enumerate(titles[5:])]
+    blocked = [paper(f"https://www.{host}/story", host)
+               for host in ["scribehow.com", "wifitalents.com", "absorb.md", "wikipedia.org"]]
+    assert not curate(blocked, 10)
+    assert len(curate(primary[:3], 10)) == 3
+    assert len(curate(primary[:4] + extras, 10)) == 5
+    assert len(curate(primary[:5] + extras + blocked, 10)) == 5
+    assert len(curate(primary[:7], 10)) == 7
+    assert len(curate(primary, 15)) == 10

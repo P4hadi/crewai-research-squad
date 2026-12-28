@@ -50,12 +50,20 @@ class ReportCitationTests(unittest.TestCase):
         self.assertTrue(valid, message)
 
     def test_threshold_and_minimum(self):
-        for count, used, expected in [(10, 7, True), (10, 6, False), (6, 5, True),
-                                      (6, 4, False), (5, 4, False), (4, 4, True)]:
+        for count, used, expected in [(10, 5, True), (10, 6, True), (10, 7, True),
+                                      (10, 10, True), (10, 4, False), (6, 5, True),
+                                      (6, 4, False), (5, 4, False), (4, 4, True), (4, 3, False), (11, 11, False)]:
             numbers = ", ".join(map(str, range(1, used + 1)))
             report = re.sub(r"\[[\d, ]+\]", f"[{numbers}]", grouped_report())
             valid, message = report_guardrail(SimpleNamespace(raw=report), count)
             self.assertEqual(valid, expected, message)
+
+    def test_coverage_cannot_mask_unattributed_paragraph_or_row(self):
+        report = grouped_report()
+        for invalid in (report.replace("| Accuracy 89% | [2, 7] |", "| Accuracy 89% | |"),
+                        report.replace("[3, 9].", ".", 1),
+                        report.replace("| Metric |", "Uncited finding.\n\n| Metric |")):
+            self.assertFalse(report_guardrail(SimpleNamespace(raw=invalid), 10)[0])
 
     def test_no_dates_only_or_generic_filler(self):
         for bad in ("Punjab, India", "February 2023 to January 2024 in rural Punjab"):
