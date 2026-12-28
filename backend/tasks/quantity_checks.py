@@ -14,6 +14,14 @@ _NUMBER = re.compile(
     r"(?:[ -]?(?P<scale>lakh crore|thousand|million|billion|trillion|lakh|crore|[kmbt])s?\b)?"
     r"(?:\s*\+?\s*(?P<unit>%|percent(?:age)?\b|per cent\b|GW|TWh|MW|GWh|"
     r"GPU[ -]?hours?\b|GPUs?\b|chips?\b|parameters?\b|rupees?\b|USD\b|INR\b))?", re.I)
+_OPERATORS = {
+    "no less than": ">=", "not less than": ">=", "no more than": "<=", "not greater than": "<=",
+    "less than": "<", "below": "<", "up to": "<=", "at most": "<=",
+    "greater than": ">", "more than": ">", "above": ">", "at least": ">=",
+    "\u2264": "<=", "\u2265": ">=",
+}
+_BOUND = re.compile(r"(?:<=|>=|<|>|\u2264|\u2265|\b(?:" +
+                    "|".join(re.escape(k) for k in _OPERATORS if k.isascii()) + r"))\s*$", re.I)
 _FUTURE = re.compile(r"\b(?:expect\w*|forecast\w*|projected|projecting|targets?|targeted|targeting|"
                      r"planned|plans?|aims?|anticipated|estimated to|will|would|could|by end|proposed|proposes|scheduled)\b", re.I)
 _REAL = re.compile(r"\b(?:completed|achieved|deployed|spent|delivered|installed|produced|assembled|"
@@ -29,6 +37,7 @@ class Measure:
     unit: str
     context: str
     position: int
+    comparator: str = ""
 
     @property
     def total(self):
@@ -60,7 +69,11 @@ def _measures(text):
             unit = "year"
         elif unit in ("chips", "parameters"):
             unit = unit[:-1]
-        yield Measure(match[0].strip(), value, _SCALE.get(scale, 1), unit, text, match.start())
+        bound = _BOUND.search(cleaned[:match.start()])
+        operator = bound[0].strip().casefold() if bound else ""
+        start = bound.start() if bound else match.start()
+        yield Measure(text[start:match.end()].strip(), value, _SCALE.get(scale, 1), unit, text,
+                      start, _OPERATORS.get(operator, operator))
 
 
 def _clause(q):
@@ -87,6 +100,16 @@ def _status_issue(claim, source):
     )
 
 
+def _incompatible(a, b):
+    if a.comparator.startswith(">") and b.comparator.startswith("<"):
+        # Even when both endpoints include equality, reversing the bound
+        # changes the reported guarantee and needs a source check.
+        return a.total >= b.total
+    if b.comparator.startswith(">") and a.comparator.startswith("<"):
+        return _incompatible(b, a)
+    return False
+
+
 def _compare(q, candidates):
     # Compare the union of cited excerpts. Do not reject one citation just
     # because a different citation in the same sentence carries the number.
@@ -98,6 +121,8 @@ def _compare(q, candidates):
     same = [(i, v) for i, v in candidates if v.total == q.total and
             (v.unit == q.unit or not q.unit or not v.unit)]
     if same:
+        if all(_incompatible(q, v) for _, v in same):
+            return "comparator", same[0], "Opposite bounds on cited measurement"
         if q.unit == "year":
             return None
         listing = re.search(r"\b(?:listed|empanelled|empaneled|registered)\b", _clause(q), re.I)
@@ -149,18 +174,69 @@ def _dates(text):
             yield (match["month"].lower(), int(day), match["year"]), match[0]
 
 
+_LABEL_NOISE = set("the and for with than more less greater above below least most percent up to "
+                   "achieved reported measured about over under model system metric outcome source "
+                   "quantitative empirical observed comparison technology platform device".split())
+
+
+def _label_words(text):
+    return set(re.findall(r"[a-z][a-z0-9-]+", text.casefold())) - _LABEL_NOISE
+
+
+def _document_conflicts(rows, prose, evidence):
+    for row, row_ids, header in rows:
+        cells = row.context.strip().strip("|").split("|")
+        col = row.context[:row.position].count("|") - 1
+        metric = cells[col] + " " + (header[col] if 0 <= col < len(header) else "")
+        entity = _label_words(cells[0])
+        metric_words = _label_words(metric) - {"value", "result", "results", "performance"}
+        for statement, ids in prose:
+            shared = sorted(row_ids & ids)
+            if not shared or row.unit != statement.unit or not _incompatible(row, statement):
+                continue
+            words = _label_words(_clause(statement))
+            if entity and not entity.issubset(words):
+                continue
+            if metric_words and not metric_words.intersection(words):
+                continue
+            if not (entity | metric_words).intersection(words):
+                continue
+            years = set(re.findall(r"\b(?:19|20)\d{2}\b", row.context))
+            prose_years = set(re.findall(r"\b(?:19|20)\d{2}\b", statement.context))
+            if years and prose_years and years.isdisjoint(prose_years):
+                continue
+            source = shared[0]
+            # Target the prose instead when the cited evidence supports the table.
+            cited = [(i, v) for i in shared for v in _measures(evidence[i]["excerpt"])
+                     if v.unit == row.unit and v.total == row.total and v.comparator]
+            target = row
+            if cited and all(_incompatible(statement, v) for _, v in cited):
+                source, _ = cited[0]
+                target = statement
+            yield dict(sentence=target.context.strip(), cited_source=source,
+                       evidence_excerpt=evidence[source]["excerpt"], check_type="document_comparator",
+                       issue=f"Conflicting bounds for the same measurement: prose {statement.raw}, table {row.raw}.")
+            break
+
+
 def quantity_flags(body: str, evidence: dict) -> list[dict]:
     """Flag possible discrepancies. No provider, filesystem or model dependencies."""
     passages = {i: [part for part in _END.split(row["excerpt"]) if part.strip()]
                 for i, row in evidence.items()}
     numbers = {i: [v for part in parts for v in _measures(part)] for i, parts in passages.items()}
     flags = []
+    rows, prose, header = [], [], []
     for line in body.splitlines():
         if re.match(r"^#{1,3}\s+References\b", line, re.I):
             break
         if line.startswith("#"):
             continue
-        sentences = [line] if line.lstrip().startswith("|") else _END.split(line)
+        table = line.lstrip().startswith("|")
+        if not table:
+            header = []
+        elif not header:
+            header = line.strip().strip("|").split("|")
+        sentences = [line] if table else _END.split(line)
         for sentence in sentences:
             ids = sorted({int(n) for group in _CITE.findall(sentence) for n in group.split(",")} & evidence.keys())
             if not ids:
@@ -175,6 +251,11 @@ def quantity_flags(body: str, evidence: dict) -> list[dict]:
                     seen.add((kind, source, issue))
 
             for q in _measures(sentence):
+                if q.comparator:
+                    if table:
+                        rows.append((q, set(ids), header))
+                    else:
+                        prose.append((q, set(ids)))
                 problem = _compare(q, candidates)
                 if problem:
                     kind, (i, v), reason = problem
@@ -197,4 +278,5 @@ def quantity_flags(body: str, evidence: dict) -> list[dict]:
                 if months and month.lower() not in months:
                     i = next(i for i in ids if _MONTH.search(evidence[i]["excerpt"]))
                     flag("date", i, evidence[i]["excerpt"], f"Check month {month} against the cited dates.")
+    flags.extend(_document_conflicts(rows, prose, evidence))
     return flags

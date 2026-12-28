@@ -31,6 +31,7 @@ from backend.tools.search_tools import (
     APIFY_TIMEOUT_SECONDS,
     APIFY_MAX_URLS,
     search_pool,
+    blocked_url,
     authority_tier,
     authority_rank,
     clean_title as _clean_title,
@@ -44,7 +45,9 @@ from backend.tools.search_tools import (
     enrich_snippet,
     search_tavily_results,
 )
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from urllib.parse import urlsplit
+import subprocess
 from .models import SessionCreate, SourceResponse, SourceApprove, SessionStatus
 from .tasks.crew_tasks import NUMERIC_CITATION, citation_ids, prose_word_count
 from .tools.publications import curate
@@ -223,11 +226,12 @@ def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: se
             "url": url,
             "snippet": meta.get("snippet") or block[:WRITER_SNIPPET_CHARS],
             "publication_ids": meta.get("publication_ids", ()),
+            "published_date": meta.get("published_date"),
         })
 
     return [
         Source(session_id=session_id, title=item["title"], url=item["url"],
-               snippet=item["snippet"], status="pending")
+               snippet=item["snippet"], publication_year=publication_year(item), status="pending")
         for item in curate(sources, TARGET_SOURCES)
     ]
 
@@ -237,8 +241,9 @@ async def run_research_phase_task(session_id: int, topic: str):
         try:
             if TOKEN_SAVER_MODE:
                 # â”€â”€ Token-Saver Mode Phase 1: 1 Planner LLM call + deterministic Python â”€â”€â”€â”€â”€â”€
-                result_str = await _run_research_phase_token_saver(topic)
-                sources = parse_dossier_to_sources(session_id, result_str, excluded_urls=EXCLUDED_SEARCH_URLS)
+                with apify_session():
+                    result_str = await _run_research_phase_token_saver(topic)
+                    sources = parse_dossier_to_sources(session_id, result_str, excluded_urls=EXCLUDED_SEARCH_URLS)
             else:
                 crew = HierarchicalResearchCrew(Path(__file__).resolve().parent.parent)
                 with apify_session():
@@ -323,11 +328,8 @@ async def _run_research_phase_token_saver(topic: str) -> str:
 
     if os.getenv("APIFY_API_TOKEN", "").strip():
         # Dispatch one page at a time so a 402 can prevent the next paid run.
-        with apify_session() as blocked:
-            for source in top_sources[:APIFY_MAX_URLS]:
-                await _enrich_source(source)
-                if blocked.is_set():
-                    break
+        for source in top_sources[:APIFY_MAX_URLS]:
+            await _enrich_source(source)
 
         # Enrichment can reveal a shared DOI. Refill from the original pool.
         top_sources = curate(top_sources + candidates, TARGET_SOURCES)
@@ -336,10 +338,11 @@ async def _run_research_phase_token_saver(topic: str) -> str:
     for i, c in enumerate(top_sources, 1):
         snippet = c["snippet"]
         title = c["title"]
-        VERIFIED_SEARCH_SOURCES[c["url"]] = {
+        search_pool()[c["url"]] = VERIFIED_SEARCH_SOURCES[c["url"]] = {
             "title": title,
             "snippet": snippet,
             "publication_ids": c["publication_ids"],
+            "published_date": c.get("published_date"),
         }
         VERIFIED_SEARCH_URLS.add(c["url"])
         lines.append(
@@ -422,7 +425,9 @@ def _parse_planner_queries(raw: str, topic: str) -> list[str]:
         if q.casefold() not in seen:
             seen.add(q.casefold())
             deduped.append(q)
-    return deduped[:5]
+    reserved = [f"{topic} primary study technical paper", f"{topic} official institutional release data"]
+    reserved_terms = {q.casefold() for q in reserved}
+    return [q for q in deduped if q.casefold() not in reserved_terms][:3] + reserved
 
 
 GROQ_EVIDENCE_TOKENS = 2300
@@ -457,6 +462,47 @@ def writer_evidence(sources: list[dict], model: str) -> str:
         else:
             high = mid - 1
     return render(low, True)
+
+
+def publication_year(source: dict) -> str | None:
+    year = r"((?:19|20)\d{2})"
+    for key in ("publication_year", "year", "published_date", "publication_date", "datePublished"):
+        match = re.search(r"\b" + year + r"\b", str(source.get(key) or ""))
+        if match:
+            return match[1]
+    # Study periods and forecast horizons in free text are not publication dates.
+    match = re.search(
+        r"\b(?:first published|published(?: online)?|publication date)\s*[:,-]?\s*"
+        r"(?:(?:in|on)\s+)?(?:(?:[A-Za-z]{3,9}|\d{1,2})[ ,/-]+){0,3}" + year + r"\b",
+        source.get("snippet") or "", re.I)
+    if not match:
+        match = re.search(r"/" + year + r"[-/](?:0?[1-9]|1[0-2])(?:[-/]|$)",
+                          urlsplit(source.get("url", "")).path)
+    return match[1] if match else None
+
+
+def bibtex_entry(source: dict) -> str:
+    title = source["title"]
+    key = re.sub(r"[^a-z0-9]", "", title.lower().split()[0]) if title.split() else "source"
+    year = publication_year(source)
+    lines = [f"@misc{{{key or 'source'}_{source['citation_num']},", f"  title = {{{title}}},",
+             f"  howpublished = {{\\url{{{source['url']}}}}},"]
+    if year:
+        lines.append(f"  year = {{{year}}},")
+    return "\n".join([*lines, f"  note = {{Accessed: {date.today().isoformat()}}}", "}"])
+
+
+def build_commit() -> str | None:
+    try:
+        result = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=Path(__file__).resolve().parent,
+                                capture_output=True, text=True, check=True, timeout=2)
+        return result.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        revision = os.getenv("BUILD_COMMIT", "")
+        return revision[:12] if re.fullmatch(r"[a-fA-F0-9]{7,40}", revision) else None
+
+
+BUILD_COMMIT = build_commit()
 
 
 async def run_writing_phase_task(session_id: int, topic: str, approved_sources_data: list, special_instructions: str | None = None):
@@ -515,6 +561,14 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
 
                 clean_body, citable_sources = compact_citations(clean_body, citable_sources, verification)
 
+                tier_counts = {f"tier_{rank}": 0 for rank in (1, 2, 3)}
+                for source in citable_sources:
+                    tier_counts[f"tier_{authority_rank(source['url'])}"] += 1
+                verification.setdefault("diagnostics", {}).update(
+                    git_commit=BUILD_COMMIT, review_status=review_metadata(verification)["review_status"],
+                    source_tier_counts=tier_counts,
+                )
+
                 # Build clean, deterministic IEEE-style References section from actual approved sources
                 ref_lines = ["\n\n## References\n"]
                 for s in citable_sources:
@@ -539,25 +593,7 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
                 # NEW: Generate BibTeX file for the approved sources (best-effort)
                 try:
                     bib_file = str(Path(output_file).with_suffix(".bib"))
-                    bib_entries = []
-                    for s in citable_sources:
-                        title = s.get("title", "Verified Source").strip()
-                        url = s.get("url", "").strip()
-                        num = s.get("citation_num", 1)
-                        if url and url.startswith("http"):
-                            # Create a simple bibtex key: first_word_year_num
-                            clean_title = re.sub(r'[^a-zA-Z0-9]', '', title.split()[0]) if title.split() else "source"
-                            bib_key = f"{clean_title.lower()}_2026_{num}"
-                            entry = (
-                                f"@misc{{{bib_key},\n"
-                                f"  title = {{{title}}},\n"
-                                f"  howpublished = {{\\url{{{url}}}}},\n"
-                                f"  year = {{2026}},\n"
-                                f"  note = {{Accessed: 2026-12-12}}\n"
-                                f"}}"
-                            )
-                            bib_entries.append(entry)
-
+                    bib_entries = [bibtex_entry(source) for source in citable_sources]
                     if bib_entries:
                         with open(bib_file, "w", encoding="utf-8") as f:
                             f.write("\n\n".join(bib_entries))
@@ -703,11 +739,14 @@ async def approve_sources(session_id: int, data: SourceApprove, background_tasks
         source = await db.get(Source, sid)
         if source is None or source.session_id != session_id:
             raise HTTPException(status_code=422, detail="Invalid source for this session")
+        if sid in selected and blocked_url(source.url):
+            raise HTTPException(status_code=422, detail="Blocked source. Reload or deselect it before approval.")
         rows[sid] = source
     for sid, source in rows.items():
         source.status = "approved" if sid in selected else "rejected"
         if sid in selected:
             approved_sources_data.append({
+                "publication_year": source.publication_year,
                 "title": source.title,
                 "snippet": source.snippet,
                 "url": source.url,

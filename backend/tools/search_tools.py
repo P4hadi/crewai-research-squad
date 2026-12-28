@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Event
 from typing import Dict
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 from crewai.tools import tool
 import requests
 import re
@@ -24,7 +24,7 @@ LAST_RESORT_DOMAINS = {
     "visionias.in", "insightsonindia.com", "byjus.com", "testbook.com", "substack.com",
 }
 DEFAULT_BLOCKED_DOMAINS = LAST_RESORT_DOMAINS | {
-    "scribehow.com", "wifitalents.com", "absorb.md", "wikipedia.org", "wikihow.com",
+    "startupstash.com", "linkedin.com", "scribehow.com", "wifitalents.com", "absorb.md", "wikipedia.org", "wikihow.com",
     "instagram.com", "facebook.com", "tiktok.com", "pinterest.com",
     "quora.com", "x.com", "twitter.com", "reddit.com", "youtube.com",
     "medium.com", "blogspot.com", "wordpress.com", "swiftorial.com",
@@ -32,17 +32,52 @@ DEFAULT_BLOCKED_DOMAINS = LAST_RESORT_DOMAINS | {
 }
 
 INSTITUTIONAL_DOMAINS = {
-    "gov", "gov.in", "pib.gov.in", "nic.in", "gov.uk", "gov.au", "edu", "ac.in", "europa.eu", "isas.nus.edu.sg", "worldbank.org",
+    "arxiv.org", "nature.com", "science.org", "ieee.org", "acm.org", "pubmed.ncbi.nlm.nih.gov",
+    "pmc.ncbi.nlm.nih.gov", "ac.uk", "gov", "gov.in", "pib.gov.in", "nic.in", "gov.uk", "gov.au", "edu", "ac.in", "europa.eu", "isas.nus.edu.sg", "worldbank.org",
     "imf.org", "oecd.org", "unesco.org", "brookings.edu", "nasscom.in",
 }
 RESEARCH_DOMAINS = {
-    "ieee.org", "nature.com", "arxiv.org", "sciencedirect.com", "weforum.org",
-    "mckinsey.com", "acm.org", "springer.com",
+    "sciencedirect.com", "weforum.org",
+    "mckinsey.com", "springer.com",
 }
 
 
 def matches_domain(host: str, domains: set[str]) -> bool:
+    host = host.casefold().rstrip(".")
     return any(host == d or host.endswith("." + d) for d in domains)
+
+
+def blocked_url(url: str) -> bool:
+    return matches_domain(urlsplit(url).hostname or "", DEFAULT_BLOCKED_DOMAINS)
+
+
+def rejected_destination(requested: str, result: dict) -> bool:
+    """Inspect provider-reported page URLs, not the API endpoint's response URL."""
+    origin = urlsplit(requested)
+    for item in (result, result.get("crawl"), result.get("metadata")):
+        if not isinstance(item, dict):
+            continue
+        for field in ("loadedUrl", "finalUrl", "final_url", "canonicalUrl", "canonical_url", "url"):
+            value = item.get(field)
+            if not isinstance(value, str) or not value.strip():
+                continue
+            try:
+                dest = urlsplit(urljoin(requested, value))
+            except ValueError:
+                return True
+            if matches_domain(dest.hostname or "", DEFAULT_BLOCKED_DOMAINS):
+                return True
+            path = dest.path.strip("/").casefold()
+            if (origin.path.strip("/") or origin.query) and (origin.path.strip("/"), origin.query) != (
+                    dest.path.strip("/"), dest.query):
+                content_query = any(not (key.startswith("utm_") or key in {"ref", "fbclid", "gclid"})
+                                    for key, _ in parse_qsl(dest.query))
+                if (not path and not content_query) or re.fullmatch(
+                    r"(?:[a-z]{2}/)?(?:home|index\.html?|pricing|login|signup|products?|"
+                    r"platform|features|solutions|tools|ai-literature-review)(?:/[^/]+)?", path
+                ):
+                    return True
+    return False
 
 
 def authority_rank(url: str) -> int:
@@ -251,7 +286,8 @@ def search_tavily_results(query: str, *, last_resort: bool = False) -> list[dict
         domain = (parsed.hostname or "").rstrip(".").removeprefix("www.")
         if parsed.scheme not in ("https", "http") or not domain or source_url in EXCLUDED_SEARCH_URLS:
             continue
-        if matches_domain(domain, excluded_domains):
+        if (matches_domain(domain, excluded_domains) or source_url in rejected_pages()
+                or rejected_destination(source_url, item)):
             continue
         title = str(item.get("title") or "Verified Source").strip()
         content = str(item.get("content") or "")
@@ -259,7 +295,8 @@ def search_tavily_results(query: str, *, last_resort: bool = False) -> list[dict
         VERIFIED_SEARCH_URLS.add(source_url)
         # Capture identifiers and headings before result scoring drops metadata.
         meta = {"title": clean_title(title, source_url, content), "snippet": snippet,
-                "publication_ids": publication_ids(source_url, content)}
+                "publication_ids": publication_ids(source_url, content),
+                "published_date": item.get("published_date") or item.get("publication_date")}
         VERIFIED_SEARCH_SOURCES[source_url] = meta
         search_pool()[source_url] = meta
         results.append({"url": source_url, "domain": domain, "query": query, **meta})
@@ -290,6 +327,14 @@ _session_sources: ContextVar[dict | None] = ContextVar("session_sources", defaul
 _crawl_urls: ContextVar[set | None] = ContextVar("crawl_urls", default=None)
 
 
+_rejected_pages: ContextVar[set | None] = ContextVar("rejected_pages", default=None)
+
+
+def rejected_pages():
+    pages = _rejected_pages.get()
+    return pages if pages is not None else set()
+
+
 def search_pool():
     """Supplement a crew dossier only with results from its own searches."""
     pool = _session_sources.get()
@@ -306,10 +351,12 @@ def apify_session():
     blocked = Event()
     token = _apify_blocked.set(blocked)
     pool_token = _session_sources.set({})
+    reject_token = _rejected_pages.set(set())
     crawl_token = _crawl_urls.set(set())
     try:
         yield blocked
     finally:
+        _rejected_pages.reset(reject_token)
         _crawl_urls.reset(crawl_token)
         _session_sources.reset(pool_token)
         _apify_blocked.reset(token)
@@ -353,6 +400,9 @@ def _apify_scrape(url: str) -> str:
         item = items[0]
         if not isinstance(item, dict):
             return ""
+        if rejected_destination(url, item):
+            rejected_pages().add(url)
+            return ""
         content = item.get("text") or item.get("markdown")
         return content.strip() if isinstance(content, str) else ""
     except (requests.RequestException, ValueError):
@@ -391,6 +441,9 @@ def tavily_scraper(url: str) -> str:
             data = response.json()
             results = data.get("results", [])
             if results:
+                if rejected_destination(url, results[0]):
+                    rejected_pages().add(url)
+                    return "Article redirected to an ineligible landing page. Skip this source."
                 tavily_content = results[0].get("raw_content", "") or results[0].get("content", "")
                 if tavily_content and len(tavily_content.strip()) >= 500:
                     logger.info("[Hybrid Scraper] Tavily extracted %d chars for %s.", len(tavily_content), url)
@@ -407,6 +460,8 @@ def tavily_scraper(url: str) -> str:
     if apify_content:
         return apify_content[:2500]
 
+    if url in rejected_pages():
+        return "Article redirected to an ineligible landing page. Skip this source."
     fallback = VERIFIED_SEARCH_SOURCES.get(url, {}).get("snippet")
     if fallback:
         return fallback

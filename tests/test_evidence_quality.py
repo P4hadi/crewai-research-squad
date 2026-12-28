@@ -84,12 +84,13 @@ def test_eight_of_ten_renumbered_with_grouped_and_repeated_ids():
     ("Indian hospitals must comply with HIPAA and GDPR [1].", "Privacy", "regulation"),
     ("Screening reduces travel and waiting times [1].", "Accuracy was 85%.", "endpoint"),
 ])
-def test_local_warnings_survive_a_clean_score_without_extra_calls(monkeypatch, sentence, excerpt, expected):
+def test_local_warnings_reach_the_single_repair_even_after_a_clean_score(monkeypatch, sentence, excerpt, expected):
     ask = Mock(return_value='{"score":9.5,"material_errors":[]}')
     monkeypatch.setattr(verifier, "_ask", ask)
     _, result = verifier.verify_and_repair(sentence, [{"url": "https://example.edu", "snippet": excerpt}])
-    ask.assert_called_once()
-    assert "checks" in ask.call_args.args[2]
+    assert ask.call_count == 2
+    assert "checks" in ask.call_args_list[0].args[2]
+    assert expected in ask.call_args_list[1].args[2]["edits"][0]["issue"]
     assert result["status"] == "needs_review"
     assert expected in result["flagged_claims"][0]["issue"]
 
@@ -122,6 +123,10 @@ def test_writer_exports_only_cited_approvals(monkeypatch, tmp_path):
                for n in range(1, 11)]
     asyncio.run(main.run_writing_phase_task(21, "Study", sources))
     assert session.status == "completed"
+    assert session.claim_verification["diagnostics"] == {
+        "git_commit": main.BUILD_COMMIT, "review_status": "review_unavailable",
+        "source_tier_counts": {"tier_1": 8, "tier_2": 0, "tier_3": 0},
+    }
     text, refs = session.final_report.split("## References")
     assert "First [1, 2]. Others [3], [4], [5, 6, 7, 8]." in text
     bib = (tmp_path / "output/session_21.bib").read_text(encoding="utf8")

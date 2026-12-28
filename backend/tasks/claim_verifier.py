@@ -231,10 +231,9 @@ def local_flags(body: str, evidence: dict) -> list[dict]:
     return flags
 
 
-def _review(body: str, evidence: dict) -> Review:
+def _review(body: str, evidence: dict, warnings: list[dict]) -> Review:
     model = research_model() if os.getenv("GROQ_API_KEY", "").strip() else LITE_MODEL
     payload = {"report": body, "sources": evidence}
-    warnings = local_flags(body, evidence)
     if warnings:
         payload["checks"] = [{"sentence": flag["sentence"], "issue": flag["issue"]} for flag in warnings]
     review = Review.model_validate_json(_ask(model, REVIEW_PROMPT, payload))
@@ -249,6 +248,18 @@ def _review(body: str, evidence: dict) -> Review:
         if not claim.evidence_excerpt or claim.evidence_excerpt not in source["excerpt"]:
             claim.evidence_excerpt = source["excerpt"]
     return review
+
+
+def _repair_targets(findings: list[dict]) -> list[Claim]:
+    # The writer returns one replacement per distinct span, even if two checks disagree with it.
+    targets = {}
+    for finding in findings:
+        sentence = finding["sentence"]
+        if sentence in targets:
+            targets[sentence].issue += " " + finding["issue"]
+        else:
+            targets[sentence] = Claim(**{k: finding[k] for k in Claim.model_fields})
+    return list(targets.values())
 
 
 def _repair(body: str, claims: list[Claim], evidence: dict) -> str:
@@ -300,38 +311,36 @@ def verify_and_repair(body: str, sources: list[dict]) -> tuple[str, dict]:
         }
         if not evidence:
             raise ValueError("No approved evidence")
-        review = _review(body, evidence)
+        warnings = local_flags(body, evidence) + quantity_flags(body, evidence)
+        review = _review(body, evidence, warnings)
         for attempt in range(2):
-            passed = review.score >= 9 and not review.material_errors
+            findings = [c.model_dump() for c in review.material_errors] + warnings
+            passed = review.score >= 9 and not findings
             result = {"status": "passed" if passed else "needs_review",
                       "score": review.score,
-                      "flagged_claims": [c.model_dump() for c in review.material_errors],
+                      "flagged_claims": findings,
                       "message": "Revised once and rescored." if attempt else "Original draft reviewed."}
             if passed or attempt:
                 break
-            if not review.material_errors:
+            if not findings:
                 result["message"] = "Score below 9. Reviewer supplied no sentences to revise."
                 break
             result["message"] = "Repair or recheck unavailable. Showing the original draft and its review."
             stage = "repair"
-            revised = _repair(body, review.material_errors, evidence)
+            revised = _repair(body, _repair_targets(findings), evidence)
             stage = "recheck"
-            review = _review(revised, evidence)
+            warnings = local_flags(revised, evidence) + quantity_flags(revised, evidence)
+            review = _review(revised, evidence, warnings)
             body = revised
     except Exception as exc:
         metadata.update(_failure(exc))
     finally:
         _request.reset(token)
-    # Warnings use the final text. They never initiate a separate model pass.
-    for warning in local_flags(body, evidence):
-        if not any(c["sentence"] == warning["sentence"] for c in result["flagged_claims"]):
-            result["flagged_claims"].append(warning)
-        if result["status"] == "passed":
-            result["status"] = "needs_review"
-    for finding in quantity_flags(body, evidence):
-        result["flagged_claims"].append(finding)
-        if result["status"] == "passed":
-            result["status"] = "needs_review"
+    # Use the retained draft, including when repair or rescore failed.
+    for finding in local_flags(body, evidence) + quantity_flags(body, evidence):
+        if finding not in result["flagged_claims"]:
+            result["flagged_claims"].append(finding)
+        result["status"] = "needs_review"
     result["review_status"] = review_metadata(result)["review_status"]
     metadata.update(stage=stage, review_status=result["review_status"])
     result["diagnostics"] = metadata
