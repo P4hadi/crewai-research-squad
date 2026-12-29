@@ -59,6 +59,7 @@ def test_bad_request_metadata_and_redaction(monkeypatch, caplog):
         status_code = 400
         body = {"error": {"code": "json_validate_failed", "failed_generation": "private draft"}}
 
+    monkeypatch.setenv("WRITER_FALLBACK_MODELS", "")
     monkeypatch.setenv("GROQ_API_KEY", "fake-secret")
     monkeypatch.setenv("PLANNER_MODEL", "groq/test-model")
     complete = Mock(side_effect=BadRequestError("private draft fake-secret"))
@@ -146,3 +147,73 @@ def test_recovered_provider_failure_is_recorded(monkeypatch):
     assert review["diagnostics"]["provider"] == "gemini"
     assert review["diagnostics"]["failed_attempts"][0]["error_type"] == "TimeoutError"
     assert review["diagnostics"]["failed_attempts"][0]["provider"] == "groq"
+
+
+def run_mock_review(monkeypatch, replies):
+    monkeypatch.setenv("GROQ_API_KEY", "fixture-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "fixture-gemini")
+    monkeypatch.setenv("PLANNER_MODEL", "groq/openai/gpt-oss-20b")
+    monkeypatch.setenv("WRITER_FALLBACK_MODELS", "gemini/test-lite,groq/third")
+    complete = Mock(side_effect=replies)
+    monkeypatch.setattr(verifier.litellm, "completion", complete)
+    _, review = verifier.verify_and_repair("Confidential paper [1].",
+        [{"url": "https://example.edu", "snippet": "Sensitive excerpt. " * 45}])
+    return complete, review
+
+
+def rejection(code, status=400):
+    error = Exception("fixture-key Confidential paper")
+    error.status_code = status
+    error.response = Mock()
+    error.response.json.return_value = {"error": {"code": code, "type": "invalid_request_error",
+                                                  "failed_generation": "Sensitive excerpt"}}
+    return error
+
+
+@pytest.mark.parametrize("code", ["json_validate_failed", "context_length_exceeded"])
+def test_verifier_recovers_once_from_recognized_bad_request(monkeypatch, caplog, code):
+    reply = Mock()
+    reply.choices = [Mock(message=Mock(content='{"score":9,"material_errors":[]}'))]
+    complete, review = run_mock_review(monkeypatch, [rejection(code), reply])
+    assert review["review_status"] == "completed"
+    first, second = [c.kwargs for c in complete.call_args_list]
+    assert first["model"] == "groq/openai/gpt-oss-20b" and second["model"] == "gemini/test-lite"
+    assert (len(second["messages"][1]["content"]) < len(first["messages"][1]["content"])) == (code == "context_length_exceeded")
+    failure, = review["diagnostics"]["failed_attempts"]
+    assert failure["model"] == first["model"] and failure["error_subtype"] == code
+    assert "fixture-key" not in caplog.text and "Confidential paper" not in caplog.text
+
+
+@pytest.mark.parametrize("status,code", [(400, "invalid_request_error"), (400, "unsupported_parameter"),
+                                         (400, "model_decommissioned"), (401, "authentication_error"),
+                                         (403, "json_validate_failed"), (400, "unknown-fixture-key")])
+def test_terminal_rejections_are_redacted(monkeypatch, caplog, status, code):
+    complete, review = run_mock_review(monkeypatch, [rejection(code, status)])
+    complete.assert_called_once()
+    assert review["review_status"] == "review_unavailable"
+    assert review["diagnostics"]["error_subtype"] == (code if code != "unknown-fixture-key" else "invalid_request_error")
+    for value in ("fixture-key", "Confidential paper", "Sensitive excerpt"):
+        assert value not in str(review) and value not in caplog.text
+
+
+def test_verifier_does_not_continue_after_bounded_fallback(monkeypatch):
+    complete, review = run_mock_review(monkeypatch, [rejection("json_validate_failed"), rejection("rate_limit_exceeded", 429)])
+    assert complete.call_count == 2 and review["review_status"] == "review_unavailable"
+    assert [f["error_subtype"] for f in review["diagnostics"]["failed_attempts"]] == [
+        "json_validate_failed", "rate_limit_exceeded"]
+
+
+def test_wrapped_provider_code_preserves_terminal_http_status():
+    outer = Exception("private")
+    outer.status_code = 403
+    outer.__cause__ = rejection("json_validate_failed")
+    assert verifier.provider_error(outer) == (403, "json_validate_failed")
+
+
+def test_json_body_subtype_uses_only_structured_fields():
+    error = Exception("json_validate_failed")
+    error.status_code = 400
+    error.body = '{"error":{"type":"invalid_request_error","message":"json_validate_failed"}}'
+    assert verifier.provider_error(error) == (400, "invalid_request_error")
+    error.body = '{"error":{"type":"invalid_request_error","code":"context_length_exceeded"}}'
+    assert verifier.provider_error(error) == (400, "context_length_exceeded")

@@ -1,5 +1,6 @@
 """Agent definitions and LLM runtime configurations."""
 
+import json
 import logging
 import os
 import re
@@ -38,6 +39,60 @@ def _fallback_chain(primary: str) -> list[str]:
     return models
 
 
+_TERMINAL_CODES = {"invalid_api_key", "authentication_error", "unsupported_parameter",
+                   "model_not_found", "model_decommissioned"}
+_SAFE_CODES = _TERMINAL_CODES | {
+    "json_validate_failed", "json_generation_failed", "context_length_exceeded",
+    "rate_limit_exceeded", "invalid_request_error",
+    "invalid_json", "request_too_large", "tool_use_failed", "token_limit_exceeded",
+}
+INPUT_SIZE_ERRORS = {"context_length_exceeded", "request_too_large", "token_limit_exceeded"}
+_VERIFIER_REJECTIONS = INPUT_SIZE_ERRORS | {"json_validate_failed", "json_generation_failed"}
+
+
+def provider_error(exc: BaseException) -> tuple[int | None, str | None]:
+    """Read SDK metadata only. Never copy messages or rejected generations."""
+    status = subtype = None
+    bad_request = False
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        response = getattr(exc, "response", None)
+        for value in (getattr(exc, "status_code", None), getattr(response, "status_code", None),
+                      getattr(exc, "code", None)):
+            if isinstance(value, (int, str)) and re.fullmatch(r"[45]\d\d", str(value)):
+                status = status or int(value)
+        bad_request |= type(exc).__name__ == "BadRequestError"
+        body = getattr(exc, "body", None)
+        if isinstance(body, (str, bytes)):
+            try:
+                body = json.loads(body)
+            except ValueError:
+                body = None
+        if response is not None and callable(getattr(response, "json", None)):
+            try:
+                data = response.json()
+            except Exception:
+                # An unreadable SDK response must not replace the original error.
+                data = None
+        else:
+            data = None
+        attributes = {"code": getattr(exc, "code", None), "type": getattr(exc, "type", None)}
+        for item in (body, data, attributes):
+            if not isinstance(item, dict):
+                continue
+            for fields in (item.get("error"), item):
+                if not isinstance(fields, dict):
+                    continue
+                for field in ("code", "type", "reason"):
+                    code = fields.get(field)
+                    if isinstance(code, str) and code.lower() in _SAFE_CODES:
+                        if subtype in (None, "invalid_request_error") or code.lower() in _TERMINAL_CODES:
+                            subtype = code.lower()
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    return status or (400 if bad_request else None), subtype
+
+
 def _transient_reason(error: BaseException) -> str | None:
     """Handle SDK status codes as well as exceptions wrapped by CrewAI."""
     seen = set()
@@ -74,16 +129,28 @@ def with_model_fallback(role: str, primary: str, call: Callable[[str], T], *, re
     chain = _fallback_chain(primary)
     if not chain:
         raise ValueError(f"No configured provider key for {role}")
+    verifier_retry = False
     for index, model in enumerate(chain):
         attempts = 2 if retry and index == 0 else 1
         for attempt in range(attempts):
             try:
                 return call(model)
             except Exception as exc:
-                reason = _transient_reason(exc)
+                if verifier_retry:
+                    raise
+                status, subtype = provider_error(exc)
+                if status in (401, 403) or subtype in _TERMINAL_CODES:
+                    raise
+                if status == 400:
+                    if role != "Claim Verifier" or subtype not in _VERIFIER_REJECTIONS:
+                        raise
+                    verifier_retry = True
+                    reason = subtype
+                else:
+                    reason = _transient_reason(exc)
                 if not reason:
                     raise
-                if attempt + 1 < attempts and reason != "empty response":
+                if not verifier_retry and attempt + 1 < attempts and reason != "empty response":
                     logger.warning("%s model %s unavailable (%s); retrying once in 5s", role, model, reason)
                     time.sleep(5)
                     continue

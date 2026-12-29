@@ -46,7 +46,7 @@ from backend.tools.search_tools import (
     search_tavily_results,
 )
 from datetime import date, datetime, timezone
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 import subprocess
 from .models import SessionCreate, SourceResponse, SourceApprove, SessionStatus
 from .tasks.crew_tasks import NUMERIC_CITATION, citation_ids, prose_word_count
@@ -475,9 +475,22 @@ def publication_year(source: dict) -> str | None:
         r"\b(?:released|first published|published(?: online)?|publication date)\s*[:,-]?\s*"
         r"(?:(?:in|on)\s+)?(?:(?:[A-Za-z]{3,9}|\d{1,2})[ ,/-]+){0,3}" + year + r"\b",
         source.get("snippet") or "", re.I)
+    if match:
+        return match[1]
+    url = urlsplit(source.get("url") or "")
+    path = unquote(url.path)
+    if url.hostname in {"arxiv.org", "www.arxiv.org"}:
+        arxiv = re.fullmatch(r"/(?:abs|pdf|html)/(\d{2})(?:0[1-9]|1[0-2])\.\d{4,5}(?:v\d+)?(?:\.pdf)?/?", path)
+        if arxiv:
+            return "20" + arxiv[1]
+    match = re.search(r"/" + year + r"[-/](?:0?[1-9]|1[0-2])(?:[-/]|$)", path)
     if not match:
-        match = re.search(r"/" + year + r"[-/](?:0?[1-9]|1[0-2])(?:[-/]|$)",
-                          urlsplit(source.get("url", "")).path)
+        match = re.search(r"(?i)(?:^|[-_/])(?:0?[1-9]|[12]\d|3[01])[-_]"
+                          r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[-_]"
+                          + year + r"(?=[._/-]|$)", path)
+    if not match:
+        # Conference IDs in filenames, excluding ordinary study-period slugs.
+        match = re.search(r"(?:^|[_-])[A-Z]{3,12}_" + year + r"(?=[_.-]|$)", path.rsplit("/", 1)[-1])
     if not match:
         match = re.search(r"\bUpdated\s*:\s*" + year + r"\b", source.get("snippet") or "", re.I)
     return match[1] if match else None

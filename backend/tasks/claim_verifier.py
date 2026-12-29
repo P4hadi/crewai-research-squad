@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import litellm
 from pydantic import BaseModel, ConfigDict, Field
 
-from backend.agents.crew_agents import research_model, with_model_fallback, writer_model
+from backend.agents.crew_agents import INPUT_SIZE_ERRORS, provider_error, research_model, with_model_fallback, writer_model
 from backend.tasks.quantity_checks import quantity_flags
 from backend.tasks.crew_tasks import citation_ids, report_guardrail
 from backend.tools.search_tools import WRITER_SNIPPET_CHARS, authority_tier
@@ -70,9 +70,11 @@ _request = ContextVar("review_request", default=None)
 
 def _ask(model: str, prompt: str, payload: dict) -> str:
     role = "Claim Verifier" if prompt == REVIEW_PROMPT else "Claim repair"
-    chars = len(prompt) + len(json.dumps(payload, ensure_ascii=False))
+    request = payload
 
     def call(selected):
+        nonlocal request
+        chars = len(prompt) + len(json.dumps(request, ensure_ascii=False))
         meta = _request.get()
         provider, _, name = selected.partition("/")
         if provider not in {"gemini", "groq"}:
@@ -82,13 +84,20 @@ def _ask(model: str, prompt: str, payload: dict) -> str:
             meta.update(provider=provider, model=f"{provider}/{safe_name}",
                         request_chars=chars, approx_input_tokens=(chars + 3) // 4)
         try:
-            return _complete(selected, prompt, payload)
+            return _complete(selected, prompt, request)
         except Exception as exc:
-            # A successful fallback otherwise hides the initial rejection.
+            failure = _failure(exc)
+            if (role == "Claim Verifier" and failure["http_status"] == 400
+                    and failure["error_subtype"] in INPUT_SIZE_ERRORS):
+                # Keep the approved evidence intact for repair and final deterministic checks.
+                request = dict(payload, sources={
+                    i: dict(row, excerpt=row["excerpt"][:len(row["excerpt"]) * 3 // 4])
+                    for i, row in payload["sources"].items()
+                })
             if meta is not None:
                 meta.setdefault("failed_attempts", []).append({
                     "provider": provider, "model": meta["model"], "request_chars": chars,
-                    "approx_input_tokens": meta["approx_input_tokens"], "role": role, **_failure(exc)})
+                    "approx_input_tokens": meta["approx_input_tokens"], "role": role, **failure})
             raise
 
     return with_model_fallback(role, model, call)
@@ -96,23 +105,9 @@ def _ask(model: str, prompt: str, payload: dict) -> str:
 
 def _failure(exc: Exception) -> dict:
     # Never serialize a provider message, body, headers or failed_generation.
-    status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
-    if not isinstance(status, (int, str)) or not re.fullmatch(r"[45]\d\d", str(status)):
-        status = None
-    body = getattr(exc, "body", None)
-    code = getattr(exc, "code", None)
-    if isinstance(body, dict):
-        error = body.get("error", body)
-        if isinstance(error, dict):
-            code = error.get("code") or code
-    allowed = {"json_validate_failed", "context_length_exceeded", "invalid_request_error",
-               "rate_limit_exceeded", "model_decommissioned", "invalid_json", "request_too_large",
-               "unsupported_parameter", "invalid_api_key", "tool_use_failed"}
-    if type(exc).__name__ == "BadRequestError" and status is None:
-        status = 400
-    http_status = int(status) if status else None
-    safe_code = code if isinstance(code, str) and code in allowed else http_status
-    return {"error_type": type(exc).__name__, "http_status": http_status, "error_code": safe_code}
+    status, subtype = provider_error(exc)
+    return {"error_type": type(exc).__name__, "http_status": status,
+            "error_code": subtype or status, "error_subtype": subtype}
 
 
 def review_metadata(review: dict | None) -> dict:
@@ -300,7 +295,7 @@ def verify_and_repair(body: str, sources: list[dict]) -> tuple[str, dict]:
     result = {"status": "unavailable", "score": None, "flagged_claims": [],
               "message": "Verification unavailable. The original draft was retained."}
     metadata = {"provider": None, "model": None, "request_chars": 0,
-                "approx_input_tokens": 0, "error_type": None, "error_code": None, "http_status": None}
+                "approx_input_tokens": 0, "error_type": None, "error_code": None, "error_subtype": None, "http_status": None}
     token = _request.set(metadata)
     initial_warnings = []
     repair_targets = []

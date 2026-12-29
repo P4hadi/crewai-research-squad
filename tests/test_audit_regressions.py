@@ -180,3 +180,26 @@ def test_hosted_paper_repositories_have_lower_priority():
 def test_duplicate_title_prefix():
     assert search.clean_title("Factsheet Details:Factsheet Details | PIB", "https://pib.gov.in/") == "Factsheet Details | PIB"
     assert search.clean_title("Economic outlook: Forecast assumptions", "https://example.org") == "Economic outlook: Forecast assumptions"
+
+
+@pytest.mark.parametrize("path,year", [
+    ("example.org/chatgpt-24-april-2023_ext.pdf", "2023"),
+    ("example.org/ICACIN_2024_Camera_Ready_Paper_32.pdf", "2024"),
+    ("arxiv.org/html/2601.15163v1", "2026"),
+    ("arxiv.org/html/2601.12345", "2026"),
+    ("arxiv.org/abs/2509.12345", "2025"),
+    ("arxiv.org/pdf/2303.1234.pdf", "2023"),
+    ("arxiv.org/pdf/2413.12345", None),
+    ("example.com/html/2601.15163v1", None),
+    ("example.org/projections-for-2030.pdf", None),
+])
+def test_url_publication_year(path, year):
+    assert main.publication_year({"url": "https://" + path}) == year
+
+
+def test_camera_ready_paragraph_is_not_a_title():
+    fragment = ("The key contributions of this research are out-lined as follows: \u2022 "
+                "Benchmarking Optimal LLM Fine-Tuning Techniques: This study will sys-tematically evaluate methods")
+    url = "https://repository.edu/domain-adaptation-for-public-services.pdf"
+    assert search.clean_title(fragment, url, fragment) == "Domain Adaptation For Public Services"
+    assert search.clean_title(fragment, url, fragment + "\n# Measuring Public Service Quality") == "Measuring Public Service Quality"
