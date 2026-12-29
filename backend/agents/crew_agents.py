@@ -140,10 +140,11 @@ def with_model_fallback(role: str, primary: str, call: Callable[[str], T], *, re
     if not chain:
         raise ValueError(f"No configured provider key for {role}")
     # At most two switches, even when a typed HTTP 400 precedes bad output.
-    if role == "Claim Verifier":
+    bounded = role in {"Claim Verifier", "Claim repair"}
+    if bounded:
         chain = chain[:3]
     for index, model in enumerate(chain):
-        attempts = 2 if retry and role != "Claim Verifier" and index == 0 else 1
+        attempts = 2 if retry and not bounded and index == 0 else 1
         for attempt in range(attempts):
             try:
                 return call(model)
@@ -151,10 +152,10 @@ def with_model_fallback(role: str, primary: str, call: Callable[[str], T], *, re
                 status, subtype = provider_error(exc)
                 if status in (401, 403) or subtype in _TERMINAL_CODES:
                     raise
-                if role == "Claim Verifier" and isinstance(exc, VerifierResponseError):
+                if bounded and isinstance(exc, VerifierResponseError):
                     reason = exc.category
                 elif status == 400:
-                    if role != "Claim Verifier" or subtype not in _VERIFIER_REJECTIONS:
+                    if not bounded or subtype not in _VERIFIER_REJECTIONS:
                         raise
                     reason = subtype
                 else:

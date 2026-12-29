@@ -224,6 +224,17 @@ def _document_conflicts(rows, prose, evidence):
             break
 
 
+def undated_population_stat(text: str) -> bool:
+    """A national event's respondents are not a national population estimate."""
+    text = re.sub(r"\bnational\s+(?:conference|meeting|symposium|convention)s?\b", "", text, flags=re.I)
+    return bool(
+        re.search(r"\b(?:national\w*|population|workforce|physicians?|doctors?|nurses?|"
+                  r"professionals?|health workers?|medical staff)\b", text, re.I)
+        and re.search(r"\d[\d,.]*\s*(?:%|percent|per\s+\d|million|lakh|crore|physicians?|doctors?|nurses?)", text, re.I)
+        and not re.search(r"\b(?:19|20)\d{2}\b|historical|undated|year unspecified", text, re.I)
+    )
+
+
 def quantity_flags(body: str, evidence: dict) -> list[dict]:
     """Flag possible discrepancies. No provider, filesystem or model dependencies."""
     passages = {i: [part for part in _END.split(row["excerpt"]) if part.strip()]

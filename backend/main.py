@@ -92,20 +92,27 @@ def compact_citations(body: str, sources: list[dict], verification: dict) -> tup
     """Map approved IDs to first-use order after the verifier has finished editing."""
     mapping = {}
 
-    def replace_group(match):
+    def replace_group(match, *, register=True):
         numbers = [int(value) for value in match[1].split(",")]
         for number in numbers:
             if not 1 <= number <= len(sources):
                 raise ValueError(f"Unapproved citation [{number}]")
-            mapping.setdefault(number, len(mapping) + 1)
-        return "[" + ", ".join(str(mapping[n]) for n in numbers) + "]"
+            if register:
+                mapping.setdefault(number, len(mapping) + 1)
+        return "[" + ", ".join(str(mapping[n]) for n in numbers if n in mapping) + "]"
 
     body = re.split(r"(?im)^#{2,3}\s+References\b", body, maxsplit=1)[0].rstrip()
     body = NUMERIC_CITATION.sub(replace_group, body)
+    # Audit snapshots and UI findings share approved IDs until this single export pass.
+    # Only the retained report can introduce references.
+    diagnostics = verification.setdefault("diagnostics", {})
+    diagnostics.setdefault("failed_attempts", [])
+    for key in ("initial_warnings", "repair_targets", "final_warnings"):
+        for item in diagnostics.get(key, []):
+            item["cited_source"] = mapping.get(item["cited_source"])
     for claim in verification.get("flagged_claims", []):
-        number = claim["cited_source"]
-        claim["cited_source"] = mapping.get(number)
-        claim["sentence"] = NUMERIC_CITATION.sub(replace_group, claim["sentence"])
+        claim["cited_source"] = mapping.get(claim["cited_source"])
+        claim["sentence"] = NUMERIC_CITATION.sub(lambda m: replace_group(m, register=False), claim["sentence"])
     cited = [dict(sources[old - 1], citation_num=new) for old, new in mapping.items()]
     return body, cited
 

@@ -14,7 +14,7 @@ from backend.agents.crew_agents import (
     INPUT_SIZE_ERRORS, VerifierResponseError, provider_error, research_model,
     with_model_fallback, writer_model,
 )
-from backend.tasks.quantity_checks import quantity_flags
+from backend.tasks.quantity_checks import quantity_flags, undated_population_stat
 from backend.tasks.crew_tasks import citation_ids, report_guardrail
 from backend.tools.search_tools import WRITER_SNIPPET_CHARS, authority_tier
 
@@ -78,11 +78,11 @@ def _unique_fields(pairs: list[tuple]) -> dict:
     return obj
 
 
-def _parse_review(raw: str, body: str, evidence: dict) -> Review:
-    """Accept a single review, with optional presentation markup or metadata."""
+def _response_object(raw: str) -> dict:
+    """Decode one object, accepting only known display wrappers."""
     if not isinstance(raw, str) or not raw.strip():
         raise VerifierResponseError("malformed_json")
-    text = re.sub(r"^(?:here is the json|json|review):\s*", "", raw.strip(), flags=re.I)
+    text = re.sub(r"^(?:here is the json|json|review|repair):\s*", "", raw.strip(), flags=re.I)
     fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.I | re.S)
     if fence:
         text = fence[1]
@@ -95,9 +95,14 @@ def _parse_review(raw: str, body: str, evidence: dict) -> Review:
     if not isinstance(data, dict):
         raise VerifierResponseError("invalid_value")
 
-    # Discard presentation metadata only. Never discard unknown findings.
+    # Discard only presentation metadata shared by reviews and repairs.
     for key in ("metadata", "model", "timestamp"):
         data.pop(key, None)
+    return data
+
+
+def _parse_review(raw: str, body: str, evidence: dict) -> Review:
+    data = _response_object(raw)
     if set(data) in ({"review"}, {"result"}):
         data = next(iter(data.values()))
         if not isinstance(data, dict):
@@ -126,7 +131,7 @@ def _parse_review(raw: str, body: str, evidence: dict) -> Review:
     return review
 
 
-def _ask(model: str, prompt: str, payload: dict) -> Review | str:
+def _ask(model: str, prompt: str, payload: dict, *, validate_repair=None) -> Review | str:
     role = "Claim Verifier" if prompt == REVIEW_PROMPT else "Claim repair"
     request = payload
 
@@ -145,6 +150,8 @@ def _ask(model: str, prompt: str, payload: dict) -> Review | str:
             response = _complete(selected, prompt, request)
             if role == "Claim Verifier":
                 return _parse_review(response, request["report"], request["sources"])
+            if validate_repair is not None:
+                return validate_repair(response)
             return response
         except Exception as exc:
             failure = _failure(exc)
@@ -156,9 +163,9 @@ def _ask(model: str, prompt: str, payload: dict) -> Review | str:
                     for i, row in payload["sources"].items()
                 })
             if meta is not None:
-                meta.setdefault("failed_attempts", []).append({
+                meta["failed_attempts"].append({
                     "provider": provider, "model": meta["model"], "request_chars": chars,
-                    "approx_input_tokens": meta["approx_input_tokens"], "role": role, **failure})
+                    "approx_input_tokens": meta["approx_input_tokens"], "role": role, "stage": meta["stage"], **failure})
             raise
 
     return with_model_fallback(role, model, call)
@@ -170,7 +177,10 @@ def _failure(exc: Exception) -> dict:
         return {"error_type": "ValidationError", "http_status": None, "error_code": None,
                 "error_subtype": exc.category, "validation_category": exc.category}
     status, subtype = provider_error(exc)
-    return {"error_type": type(exc).__name__, "http_status": status,
+    kind = type(exc).__name__
+    if not re.fullmatch(r"[A-Za-z]{1,48}(?:Error|Exception|Timeout)", kind):
+        kind = "ProviderError"
+    return {"error_type": kind, "http_status": status,
             "error_code": subtype or status, "error_subtype": subtype}
 
 
@@ -186,9 +196,14 @@ def review_metadata(review: dict | None) -> dict:
             status = "review_unavailable"
         elif review["score"] < 9 or review.get("flagged_claims"):
             status = "needs_review"
+    diagnostics = dict(review.get("diagnostics") or {})
+    # Re-export legacy records without their original free-text audit fields.
+    for key in ("initial_warnings", "repair_targets", "final_warnings"):
+        if key in diagnostics:
+            diagnostics[key] = _audit_rows(diagnostics[key])
     return {"review_status": status, "score": review.get("score"),
             "finding_count": len(review.get("flagged_claims", [])),
-            "diagnostics": review.get("diagnostics", {})}
+            "diagnostics": diagnostics}
 
 
 def _complete(model: str, prompt: str, payload: dict) -> str:
@@ -267,10 +282,7 @@ def local_flags(body: str, evidence: dict) -> list[dict]:
             elif _SHARE.search(text):
                 # Multi-source claims need an explicit denominator to attribute the warning.
                 problems.extend(_arithmetic_issues(text, "", None))
-            if (re.search(r"(?i)\b(?:national\w*|population|workforce|physicians?|doctors?|nurses?|"
-                          r"healthcare professionals?|health workers?|medical staff|trained professionals?)\b", text)
-                    and re.search(r"\d[\d,.]*\s*(?:%|percent|per\s+\d|million|lakh|crore|physicians?|doctors?|nurses?)", text, re.I)
-                    and not re.search(r"\b(?:19|20)\d{2}\b|historical|undated|year unspecified", text, re.I)):
+            if undated_population_stat(text):
                 problems.append("National or workforce statistic lacks a measurement year.")
             if (india and re.search(r"\b(?:HIPAA|GDPR)\b", text)
                     and not re.search(r"(?i)cross[- ]border|territorial|jurisdiction|covered entit|"
@@ -319,16 +331,29 @@ def _repair(body: str, claims: list[Claim], evidence: dict) -> str:
             raise ValueError("Ambiguous edit")
         excerpts = {i: evidence[i]["excerpt"] for i in citation_ids(claim.sentence) | {claim.cited_source}}
         edits.append({"sentence": claim.sentence, "excerpts": excerpts, "issue": claim.issue})
-    answer = json.loads(_ask(writer_model(), REPAIR_PROMPT, {"edits": edits}))
-    replacements = answer["replacements"]
-    if not isinstance(replacements, list) or len(replacements) != len(edits):
-        raise ValueError("Incomplete repair")
+
+    def validate(raw: str) -> str:
+        answer = _response_object(raw)
+        if set(answer) == {"result"} and isinstance(answer["result"], dict):
+            answer = answer["result"]
+        if "replacements" not in answer:
+            raise VerifierResponseError("missing_field")
+        if set(answer) != {"replacements"}:
+            raise VerifierResponseError("unexpected_field")
+        return _apply_repair(body, claims, len(evidence), answer["replacements"])
+
+    return _ask(writer_model(), REPAIR_PROMPT, {"edits": edits}, validate_repair=validate)
+
+
+def _apply_repair(body: str, claims: list[Claim], source_count: int, replacements: list[str]) -> str:
+    if not isinstance(replacements, list) or len(replacements) != len(claims):
+        raise VerifierResponseError("invalid_value")
     patches = []
     for claim, replacement in zip(claims, replacements):
-        if not isinstance(replacement, str) or not replacement.strip() or "\n" in replacement:
-            raise ValueError("Invalid replacement")
+        if not isinstance(replacement, str) or not replacement.strip() or "\n" in replacement or "\r" in replacement:
+            raise VerifierResponseError("invalid_value")
         if citation_ids(claim.sentence) != citation_ids(replacement):
-            raise ValueError("Repair changed attribution")
+            raise VerifierResponseError("invalid_value")
         start = body.index(claim.sentence)
         patches.append((start, start + len(claim.sentence), replacement.strip()))
     # Right-to-left offsets keep replacements local even when sentence lengths change.
@@ -338,10 +363,23 @@ def _repair(body: str, claims: list[Claim], evidence: dict) -> str:
             raise ValueError("Overlapping edits")
         body = body[:start] + replacement + body[end:]
         boundary = start
-    valid, result = report_guardrail(SimpleNamespace(raw=body), len(evidence))
+    valid, result = report_guardrail(SimpleNamespace(raw=body), source_count)
     if not valid:
-        raise ValueError("Repair failed report validation")
+        raise VerifierResponseError("invalid_value")
     return result
+
+
+def _audit_rows(findings: list[dict]) -> list[dict]:
+    """Snapshot IDs before compaction. Issues and evidence are for the findings panel only."""
+    rows = []
+    for item in findings:
+        code = item.get("check_type", item.get("code", "claim"))
+        if "measurement year" in item.get("issue", ""):
+            code = "undated_population"
+        if not isinstance(code, str) or not re.fullmatch(r"[a-z_]{1,40}", code):
+            code = "claim"
+        rows.append({"cited_source": item.get("cited_source"), "code": code})
+    return rows
 
 
 def verify_and_repair(body: str, sources: list[dict]) -> tuple[str, dict]:
@@ -349,12 +387,11 @@ def verify_and_repair(body: str, sources: list[dict]) -> tuple[str, dict]:
     evidence = {}
     result = {"status": "unavailable", "score": None, "flagged_claims": [],
               "message": "Verification unavailable. The original draft was retained."}
-    metadata = {"provider": None, "model": None, "request_chars": 0,
+    metadata = {"failed_attempts": [], "stage": "review", "provider": None, "model": None, "request_chars": 0,
                 "approx_input_tokens": 0, "error_type": None, "error_code": None, "error_subtype": None, "http_status": None}
     token = _request.set(metadata)
     initial_warnings = []
     repair_targets = []
-    stage = "review"
     try:
         evidence = {
             i: {"url": s["url"], "tier": authority_tier(s["url"], s.get("title")),
@@ -364,7 +401,7 @@ def verify_and_repair(body: str, sources: list[dict]) -> tuple[str, dict]:
         if not evidence:
             raise ValueError("No approved evidence")
         warnings = local_flags(body, evidence) + quantity_flags(body, evidence)
-        initial_warnings = warnings
+        initial_warnings = _audit_rows(warnings)
         review = _review(body, evidence, warnings)
         for attempt in range(2):
             findings = [c.model_dump() for c in review.material_errors] + warnings
@@ -379,11 +416,11 @@ def verify_and_repair(body: str, sources: list[dict]) -> tuple[str, dict]:
                 result["message"] = "Score below 9. Reviewer supplied no sentences to revise."
                 break
             result["message"] = "Repair or recheck unavailable. Showing the original draft and its review."
-            stage = "repair"
+            metadata["stage"] = "repair"
             targets = _repair_targets(findings)
-            repair_targets = [target.model_dump() for target in targets]
+            repair_targets = _audit_rows([target.model_dump() for target in targets])
             revised = _repair(body, targets, evidence)
-            stage = "recheck"
+            metadata["stage"] = "recheck"
             warnings = local_flags(revised, evidence) + quantity_flags(revised, evidence)
             review = _review(revised, evidence, warnings)
             body = revised
@@ -398,9 +435,10 @@ def verify_and_repair(body: str, sources: list[dict]) -> tuple[str, dict]:
             result["flagged_claims"].append(finding)
         result["status"] = "needs_review"
     result["review_status"] = review_metadata(result)["review_status"]
-    metadata.update(stage=stage, review_status=result["review_status"])
-    result["diagnostics"] = dict(metadata, initial_warnings=initial_warnings, repair_targets=repair_targets,
-                                 final_warnings=final_warnings)
-    if metadata["error_type"] or metadata.get("failed_attempts"):
+    metadata.update(review_status=result["review_status"])
+    result["diagnostics"] = dict(metadata, initial_warnings=initial_warnings,
+                                 repair_targets=repair_targets,
+                                 final_warnings=_audit_rows(final_warnings))
+    if metadata["error_type"] or metadata["failed_attempts"]:
         logger.warning("Claim verification failure %s", json.dumps(metadata))
     return body, result

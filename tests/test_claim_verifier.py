@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -156,3 +157,114 @@ def test_high_authority_first_with_no_padding(monkeypatch, tmp_path):
     assert list(main.VERIFIED_SEARCH_SOURCES) == [
         "https://www.nature.com/data", "https://pib.gov.in/data", "https://example.org/data"
     ]
+
+
+def test_fenced_repair_uses_single_attempt(monkeypatch):
+    original = "Original claim [1]."
+    body, review, ask = run(monkeypatch, original, "Evidence", [
+        flagged(original, "Evidence", "Wrong scope"),
+        '```json\n{"replacements":["Revised claim [1]."]}\n```',
+        '{"score":9.8,"material_errors":[]}',
+    ])
+    assert body == draft("Revised claim [1].")
+    assert review["review_status"] == "completed"
+    assert review["diagnostics"]["failed_attempts"] == []
+    assert ask.call_count == 3
+
+
+@pytest.mark.parametrize("bad,subtype", [
+    ("invalid JSON private report", "malformed_json"),
+    ("{}", "missing_field"),
+    ('{"replacements":[]}', "invalid_value"),
+    ('{"replacements":["Different citation [2]."]}', "invalid_value"),
+    ('{"replacements":["x"],"private report":1}', "unexpected_field"),
+])
+def test_repair_validation_inside_fallback(monkeypatch, bad, subtype, caplog):
+    original = "Private report [1]."
+    fixed = "Corrected [1]."
+    monkeypatch.setenv("WRITER_MODEL", "gemini/primary")
+    monkeypatch.setenv("WRITER_FALLBACK_MODELS", "groq/backup,groq/third,gemini/unused")
+    monkeypatch.setenv("GROQ_API_KEY", "fixture")
+    monkeypatch.setenv("GEMINI_API_KEY", "fixture")
+    ask = Mock(side_effect=[flagged(original, "Private evidence", "Private reason"), bad,
+                            json.dumps({"replacements": [fixed]}), '{"score":9.6,"material_errors":[]}'])
+    monkeypatch.setattr(verifier, "_complete", ask)
+    body, review = verifier.verify_and_repair(draft(original), [{"url": "https://example.edu", "snippet": "Private evidence"}])
+    assert review["score"] == 9.6 and review["review_status"] == "completed"
+    assert body == draft(fixed) and ask.call_count == 4
+    assert [c.args[0] for c in ask.call_args_list[1:3]] == ["gemini/primary", "groq/backup"]
+    attempt, = review["diagnostics"]["failed_attempts"]
+    assert attempt["stage"] == "repair" and attempt["model"] == "gemini/primary"
+    assert attempt["provider"] == "gemini" and attempt["error_subtype"] == subtype
+    assert attempt["error_type"] == "ValidationError" and attempt["http_status"] is None
+    for secret in ("Private evidence", "Private report", "Private reason", "private report"):
+        assert secret not in json.dumps(review["diagnostics"]) and secret not in caplog.text
+
+
+@pytest.mark.parametrize("failure", ["repair", "recheck"])
+def test_retained_draft_keeps_safe_diagnostics_and_compacted_ids(monkeypatch, failure):
+    monkeypatch.setenv("WRITER_FALLBACK_MODELS", "")
+    monkeypatch.setenv("GROQ_API_KEY", "fixture")
+    monkeypatch.setenv("GEMINI_API_KEY", "fixture")
+    original = "Approximately 50% of the workforce works remotely [5]."
+    report = draft(original).replace("## Abstract\n\n", "## Abstract\n\nIntro [8, 4]. ")
+    sources = [{"url": f"https://example.edu/{i}", "snippet": f"Private source {i}."} for i in range(1, 9)]
+    monkeypatch.setattr(verifier, "report_guardrail", lambda out, _: (True, out.raw))
+    replies = ['{"score":7.5,"material_errors":[]}']
+    if failure == "recheck":
+        replies.append('{"replacements":["A dated estimate is required [5]."]}')
+    replies.append("not valid JSON")
+    monkeypatch.setattr(verifier, "_complete", Mock(side_effect=replies))
+    body, result = verifier.verify_and_repair(report, sources)
+    assert body == report and result["score"] == 7.5
+    exported, cited = main.compact_citations(body, sources, result)
+    assert original.replace("[5]", "[3]") in exported and cited[2]["url"] == sources[4]["url"]
+    diagnostics = result["diagnostics"]
+    assert diagnostics["failed_attempts"][0]["stage"] == failure
+    assert diagnostics["error_subtype"] == "malformed_json"
+    for group in ("initial_warnings", "repair_targets", "final_warnings"):
+        assert diagnostics[group] == [{"cited_source": 3, "code": "undated_population"}]
+    finding, = result["flagged_claims"]
+    assert finding["sentence"] in exported and finding["cited_source"] == 3
+    assert finding["evidence_excerpt"] == "Private source 5."
+    assert "Private source" not in json.dumps(diagnostics) and "workforce" not in json.dumps(diagnostics)
+
+
+@pytest.mark.parametrize("event", ["conference", "meeting", "symposium", "convention"])
+def test_national_event_does_not_mask_workforce_estimates(event):
+    report = (f"| Response | 84.6% | Emergency medicine national {event} (SAEM21) | [1] |\n"
+              "Approximately 50% of the workforce works remotely [1]. "
+              "Around 50% of modern professionals work remotely [1].")
+    evidence = {1: {"excerpt": "Response 84.6%. Employees 50%."}}
+    flags = verifier.local_flags(report, evidence)
+    assert len(flags) == 2 and all("50%" in f["sentence"] for f in flags)
+    assert not verifier.quantity_flags(report.splitlines()[0], evidence)
+
+
+def test_commit_arg_does_not_bust_dependency_cache():
+    dockerfile = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text()
+    assert dockerfile.index("pip install") < dockerfile.index("ARG BUILD_COMMIT") < dockerfile.index("ENV BUILD_COMMIT")
+
+
+def test_legacy_download_diagnostics_do_not_include_raw_claims():
+    finding = {"sentence": "Private sentence", "issue": "Private reason",
+               "evidence_excerpt": "Private evidence", "cited_source": 2}
+    raw = {"diagnostics": {key: [finding] for key in ("initial_warnings", "repair_targets", "final_warnings")}}
+    exported = verifier.review_metadata(raw)["diagnostics"]
+    assert "Private" not in json.dumps(exported)
+    assert exported["repair_targets"][0]["cited_source"] == 2
+    assert finding["sentence"] == "Private sentence"
+
+
+def test_repair_failure_shares_attempt_history_with_review(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "fixture")
+    monkeypatch.setenv("GEMINI_API_KEY", "fixture")
+    monkeypatch.setenv("WRITER_FALLBACK_MODELS", "groq/backup,gemini/third,groq/fourth")
+    monkeypatch.setenv("WRITER_MODEL", "gemini/primary")
+    original = "Private draft [1]."
+    ask = Mock(side_effect=["broken", flagged(original, "Evidence", "Scope"), "{", "{", "{"])
+    monkeypatch.setattr(verifier, "_complete", ask)
+    body, result = verifier.verify_and_repair(draft(original), [{"url": "https://example.edu", "snippet": "Evidence"}])
+    assert body == draft(original) and ask.call_count == 5
+    assert [entry["stage"] for entry in result["diagnostics"]["failed_attempts"]] == [
+        "review", "repair", "repair", "repair"]
