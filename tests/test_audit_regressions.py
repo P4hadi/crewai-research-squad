@@ -108,6 +108,9 @@ def test_crawl_redirect_stays_excluded_during_refill(monkeypatch, tmp_path, dest
     monkeypatch.setenv("APIFY_API_TOKEN", "fixture")
     monkeypatch.setattr(main, "_run_planner", lambda _: "[]")
     monkeypatch.setattr(main, "TOKEN_SAVER_MODE", True)
+    async def online(session, url):
+        return "ok", {}
+    monkeypatch.setattr(search, "_probe", online)
     for module in (main, search):
         monkeypatch.setattr(module, "VERIFIED_SEARCH_URLS", set())
         monkeypatch.setattr(module, "VERIFIED_SEARCH_SOURCES", {})
@@ -205,3 +208,222 @@ def test_camera_ready_paragraph_is_not_a_title():
     url = "https://repository.edu/domain-adaptation-for-public-services.pdf"
     assert search.clean_title(fragment, url, fragment) == "Domain Adaptation For Public Services"
     assert search.clean_title(fragment, url, fragment + "\n# Measuring Public Service Quality") == "Measuring Public Service Quality"
+
+
+class Page:
+    def __init__(self, status=200, html="", headers=None):
+        self.status = status
+        self.headers = headers or {}
+        self.content_type = "text/html"
+        self.html = html
+
+    async def __aenter__(self):
+        self.content = asyncio.StreamReader()
+        self.content.feed_data(self.html.encode())
+        self.content.feed_eof()
+        return self
+
+    async def __aexit__(self, *args):
+        pass
+
+
+def mock_pages(monkeypatch, pages):
+    calls = []
+
+    def request(session, method, url, **kwargs):
+        assert "Mozilla" in session.headers["User-Agent"]
+        assert kwargs["allow_redirects"] is False
+        calls.append((method, url))
+        if method == "GET":
+            assert kwargs["headers"]["Range"].startswith("bytes=0-")
+        answer = pages[url][method]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(search.aiohttp.ClientSession, "request", request)
+    return calls
+
+
+def test_preapproval_probe_and_refill(monkeypatch, tmp_path):
+    import socket
+
+    urls = ["https://" + host + "/study" for host in (
+        "old.gov", "nist.gov", "deleted.edu", "missing.edu", "link.springer.com",
+        "ieeexplore.ieee.org", "pubmed.ncbi.nlm.nih.gov", "agency.gov", "pewresearch.org")]
+    pages = dict(zip(urls, [
+        {"HEAD": Page(404)}, {"HEAD": Page(), "GET": Page(200, "<h1>Sorry, we cannot find that page</h1>")},
+        {"HEAD": Page(410)}, {"HEAD": socket.gaierror("NXDOMAIN")},
+        {"HEAD": Page(503)}, {"HEAD": Page(403)},
+        {"HEAD": Page(405), "GET": Page(206, '<meta name="citation_publication_date" content="2021-11-01">'
+                                          '<meta name="citation_journal_title" content="The Journal">'
+                                          '<meta name="citation_author" content="Ada Doe">')},
+        {"HEAD": Page(429)}, {"HEAD": Page(), "GET": Page(200, "<h1>Survey results</h1>")},
+    ]))
+    calls = mock_pages(monkeypatch, pages)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main, "TARGET_SOURCES", 5)
+    monkeypatch.setattr(main, "TOKEN_SAVER_MODE", True)
+    monkeypatch.setattr(main, "_run_planner", lambda _: "[]")
+    monkeypatch.delenv("APIFY_API_TOKEN", raising=False)
+    titles = ["Remote work", "Engineering", "Migration", "Supply chains", "Market effects",
+              "Medical imaging", "Molecular pathways", "Infrastructure", "Education and policy"]
+    rows = [dict(url=u, title=t, domain=u.split("/")[2], snippet="Study findings.", query="research")
+            for u, t in zip(urls, titles)]
+    monkeypatch.setattr(main, "search_tavily_results", lambda _: rows)
+    monkeypatch.setattr(main, "VERIFIED_SEARCH_SOURCES", {})
+    monkeypatch.setattr(main, "VERIFIED_SEARCH_URLS", set())
+    with search.apify_session():
+        dossier = asyncio.run(main._run_research_phase_token_saver("research"))
+        chosen = {row.url: row for row in main.parse_dossier_to_sources(31, dossier)}
+    assert set(chosen) == set(urls[4:])
+    assert chosen[urls[4]].link_status == "unreachable_transient"
+    assert chosen[urls[5]].link_status == chosen[urls[7]].link_status == "bot_blocked"
+    assert chosen[urls[6]].link_status == chosen[urls[8]].link_status == "ok"
+    assert chosen[urls[6]].publication_year == "2021"
+    assert chosen[urls[6]].citation_metadata["author"] == "Ada Doe"
+    assert ("GET", urls[1]) in calls and ("GET", urls[6]) in calls
+
+
+@pytest.mark.parametrize("message", ["404 Not Found", "Page not found", "Sorry, we cannot find that page"])
+def test_missing_page_markers(message):
+    assert search._page_metadata(f"<title>{message}</title>".encode()) is None
+
+
+def test_publisher_tags_and_bibtex():
+    tags = search._page_metadata(b"""
+      <meta name="citation_author" content="Alex Doe">
+      <meta name="citation_author" content="Sam Jones">
+      <meta name="citation_publication_date" content="2022/06/01">
+      <meta name="citation_doi" content="https://doi.org/10.1007/s00123-022-00345-6">
+      <meta name="citation_journal_title" content="Science &amp; Health">
+    """)
+    source = {"url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC1234", "citation_metadata": tags,
+              "title": "AI for LLMs and TikTok", "citation_num": 1}
+    used = set()
+    bib = main.bibtex_entry(source, used)
+    assert bib.startswith("@article{doe_2022,")
+    assert "title = {{AI} for {LLMs} and {TikTok}}" in bib
+    assert r"journal = {Science \& Health}" in bib
+    assert "author = {Alex Doe and Sam Jones}" in bib
+    assert "year = {2022}" in bib and "doi = {10.1007/s00123-022-00345-6}" in bib
+    assert main.bibtex_entry(source, used).startswith("@article{doe_2022_2,")
+
+
+def test_identifier_and_filename_priority():
+    url = "https://www.nature.com/articles/s41599-024-02675-5"
+    bib = main.bibtex_entry({"url": url, "title": "Study of public services"})
+    assert "doi = {10.1057/s41599-024-02675-5}" in bib and "year = {2024}" in bib
+    assert main.publication_year({"url": "https://example.edu/2024/04/g-Remote-Mentoring-Pfund-et-al-2021.pdf"}) == "2021"
+    assert main.publication_year({"url": "https://example.edu/2024/04/publication.pdf"}) is None
+    assert main.publication_year({"snippet": "arXiv:2605.01268"}) == "2026"
+    assert main.publication_year({"url": "https://example.edu/projections-for-2031"}) is None
+
+
+@pytest.mark.parametrize("kind,entry", [("Doctoral dissertation", "phdthesis"), ("Master's thesis", "mastersthesis"),
+                                         ("Working paper", "techreport"), ("Web page", "misc")])
+def test_thesis_report_and_unidentified_types(kind, entry):
+    bib = main.bibtex_entry({"url": "https://repository.example.edu/etd/554", "title": "The Effects of AI",
+                             "type": kind, "institution": "Example University"})
+    assert bib.startswith("@" + entry + "{effects,")
+    assert "year =" not in bib
+    if entry.endswith("thesis"):
+        assert "school = {Example University}" in bib
+
+
+@pytest.mark.parametrize("title,expected", [
+    ("News consumption survey | Reuters Institute for the Study of Journalism", "News consumption survey"),
+    ("Media and learning | Humanities and Social Sciences Communications", "Media and learning"),
+    ("[PDF] THE POWER OF PROXIMITY TO COWORKERS 1", "The Power Of Proximity To Coworkers"),
+    ("[PDF] THE POWER OF PROXIMITY TO COWORKERS 1 - Amanda Pallais", "The Power Of Proximity To Coworkers"),
+    ("Item - Local News in Context - University - Figshare", "Local News in Context"),
+    ("Economic outlook | ScienceDirect", "Economic outlook"),
+    ("Future of GDP | Luminate", "Future of GDP"),
+    ("Machine learning | Springer Nature Link", "Machine learning"),
+])
+def test_site_decoration_removed(title, expected):
+    assert search.clean_title(title, "https://example.edu/slug") == expected
+
+
+@pytest.mark.parametrize("end", ["in", "of", "for", "fostering", "including"])
+def test_partial_pdf_sentence_uses_heading(end):
+    incomplete = "The ability of mentors to guide others is critical " + end
+    assert search.clean_title(incomplete, "https://example.edu/report", incomplete + "\n# Remote Research Mentoring") == "Remote Research Mentoring"
+
+
+@pytest.mark.parametrize("host", ["thewrap.com", "variety.com", "mashable.com", "businessinsider.com"])
+def test_survey_publisher_outranks_roundup(host):
+    assert search.authority_rank("https://www." + host + "/article") == 3
+    assert search.authority_rank("https://pewresearch.org/survey") == 1
+    assert search.authority_rank("https://reutersinstitute.politics.ox.ac.uk/study") == 1
+
+
+def test_timeout_and_private_redirect(monkeypatch):
+    timeout = "https://example.edu/temporarily-busy"
+    private = "https://example.edu/redirect"
+    calls = mock_pages(monkeypatch, {
+        timeout: {"HEAD": asyncio.TimeoutError()},
+        private: {"HEAD": Page(302, headers={"Location": "http://127.0.0.1/internal"})},
+    })
+    source, = asyncio.run(search.check_candidates([
+        {"url": timeout, "title": "Study of health systems"},
+        {"url": private, "title": "Health care and remote access"},
+    ]))
+    assert source["link_status"] == "unreachable_transient"
+    assert len(calls) == 2
+
+
+def test_arxiv_and_springer_citations():
+    article = main.bibtex_entry({"title": "Workplace Policy", "url": "https://link.springer.com/article/10.1007/s12345-024-12345-6"})
+    assert article.startswith("@article{") and "doi = {10.1007/s12345-024-12345-6}" in article
+    preprint = main.bibtex_entry({"title": "A Survey of Robotics", "url": "https://arxiv.org/abs/2605.01268"})
+    assert preprint.startswith("@misc{survey_2026,") and "eprint = {2605.01268}" in preprint
+
+
+def test_clean_titles_preserve_acronyms_and_numbered_studies():
+    label = "AI, LLM, LLMs, GDP, EU, US, UK, SAEM, MCP, NIST, COVID-19 and TikTok"
+    bib = main.bibtex_entry({"title": label, "url": "https://example.org/paper"})
+    for item in label.replace(" and ", ", ").split(", "):
+        assert "{" + item + "}" in bib
+    assert search.clean_title("Clinical evidence 3", "https://example.edu/paper") == "Clinical evidence 3"
+
+
+def test_approval_preserves_link_and_bibliography_after_restart(monkeypatch):
+    from fastapi import BackgroundTasks
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
+    from backend import database_async as database
+    from backend.models import SourceApprove
+
+    async def scenario():
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        monkeypatch.setattr(database, "async_engine", engine)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(text("CREATE TABLE sources (id INTEGER PRIMARY KEY, session_id INTEGER, "
+                                        "title TEXT, snippet TEXT, url TEXT, status TEXT)"))
+            await database.init_db()
+            await database.init_db()
+            async with AsyncSession(engine, expire_on_commit=False) as db:
+                session = database.ResearchSession(topic="Public services")
+                db.add(session)
+                await db.flush()
+                row = database.Source(session_id=session.id, title="Studying public health",
+                                      url="https://example.edu/research", snippet="Findings",
+                                      publication_year="2017", link_status="bot_blocked",
+                                      citation_metadata={"author": "Alex Kim", "journal": "Public Health"})
+                db.add(row)
+                await db.commit()
+                session_id, source_id = session.id, row.id
+            async with AsyncSession(engine, expire_on_commit=False) as db:
+                tasks = BackgroundTasks()
+                pending, = await main.get_sources(session_id, db)
+                assert pending.link_status == "bot_blocked" and pending.citation_metadata["author"] == "Alex Kim"
+                selected = SourceApprove(approved_source_ids=[source_id], rejected_source_ids=[])
+                await main.approve_sources(session_id, selected, tasks, db)
+                bib = main.bibtex_entry(tasks.tasks[0].args[2][0])
+                assert "@article{kim_2017," in bib and "journal = {Public Health}" in bib
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())

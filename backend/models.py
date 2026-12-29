@@ -8,6 +8,9 @@ class SessionCreate(BaseModel):
 
 class SourceResponse(BaseModel):
     authority_tier: str
+    link_status: Optional[str] = None
+    citation_metadata: Optional[Dict[str, Any]] = None
+    publication_year: Optional[str] = None
     target_sources: int
     min_sources: int = 5
     max_sources: int = 10

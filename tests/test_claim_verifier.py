@@ -144,6 +144,9 @@ def test_high_authority_first_with_no_padding(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "_run_planner", lambda _: "[]")
     monkeypatch.setattr(main, "TARGET_SOURCES", 10)
     monkeypatch.setattr(main, "TOKEN_SAVER_MODE", True)
+    async def online(session, url):
+        return "ok", {}
+    monkeypatch.setattr(search, "_probe", online)
     monkeypatch.setattr(main, "VERIFIED_SEARCH_SOURCES", {})
     monkeypatch.setattr(main, "VERIFIED_SEARCH_URLS", set())
     domains = ["example.org", "www.nature.com", "pib.gov.in", "blog.testbook.com"]
