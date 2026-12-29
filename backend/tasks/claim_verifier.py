@@ -41,7 +41,7 @@ Score 0-10: factual/unit/scope accuracy 4, source authority 2, analytical depth 
 citation traceability 1, structure/writing 1. Return only JSON:
 {"score":9.5,"material_errors":[{"sentence":"exact unique text including citations",
 "cited_source":1,"evidence_excerpt":"short exact quote","issue":"specific reason"}]}.
-Use an integer source ID. Copy the exact sentence or table row verbatim. For a score
+Use a JSON number from 0 through 10, never a percentage. Use an integer source ID. Copy the exact sentence or table row verbatim. For a score
 below 9 include at least one actionable sentence-level issue. For a clean report return
 an empty list. Never invent evidence. Keep reasons short."""
 
@@ -108,23 +108,38 @@ def _parse_review(raw: str, body: str, evidence: dict) -> Review:
         if not isinstance(data, dict):
             raise VerifierResponseError("invalid_value")
     score = data.get("score")
-    if isinstance(score, str) and re.fullmatch(r"\d+(?:\.\d+)?", score.strip()):
-        data["score"] = float(score)
+    if isinstance(score, str):
+        # A bare 95 is ambiguous. Rescale only when the denominator is explicit.
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:/\s*(10|100)|(%))?", score.strip())
+        if match:
+            divisor = 10 if match[2] == "100" or match[3] else 1
+            data["score"] = float(match[1]) / divisor
     # Only an explicitly present null can stand for an empty collection.
     if "material_errors" in data and data["material_errors"] is None:
         data["material_errors"] = []
+    errors = data.get("material_errors")
+    if isinstance(errors, list):
+        for error in errors:
+            if isinstance(error, dict) and isinstance(error.get("cited_source"), str):
+                match = re.fullmatch(r"([1-9]\d{0,2})|\[([1-9]\d{0,2})\]", error["cited_source"].strip())
+                if match:
+                    error["cited_source"] = int(match[1] or match[2])
     try:
         review = Review.model_validate(data)
     except ValidationError as exc:
-        kind = exc.errors(include_input=False, include_context=False, include_url=False)[0]["type"]
+        error = exc.errors(include_input=False, include_context=False, include_url=False)[0]
+        kind = error["type"]
         category = {"missing": "missing_field", "extra_forbidden": "unexpected_field"}.get(kind, "invalid_value")
-        raise VerifierResponseError(category) from None
+        # Keep only schema-defined locations. A provider can inject free text as an extra key.
+        field = next((name for name in reversed(error["loc"])
+                      if name in Review.model_fields or name in Claim.model_fields), None)
+        raise VerifierResponseError(category, field) from None
 
     for claim in review.material_errors:
         source = evidence.get(claim.cited_source)
         cited = citation_ids(claim.sentence)
         if source is None or claim.sentence not in body or (cited and claim.cited_source not in cited):
-            raise VerifierResponseError("invalid_value")
+            raise VerifierResponseError("invalid_value", "cited_source" if source is None else "sentence")
         # Display only evidence actually supplied by the approver.
         if not claim.evidence_excerpt or claim.evidence_excerpt not in source["excerpt"]:
             claim.evidence_excerpt = source["excerpt"]
@@ -175,7 +190,8 @@ def _failure(exc: Exception) -> dict:
     # Never serialize a provider message, body, headers or failed_generation.
     if isinstance(exc, VerifierResponseError):
         return {"error_type": "ValidationError", "http_status": None, "error_code": None,
-                "error_subtype": exc.category, "validation_category": exc.category}
+                "error_subtype": exc.category, "validation_category": exc.category,
+                **({"validation_field": exc.field} if exc.field else {})}
     status, subtype = provider_error(exc)
     kind = type(exc).__name__
     if not re.fullmatch(r"[A-Za-z]{1,48}(?:Error|Exception|Timeout)", kind):

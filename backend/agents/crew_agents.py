@@ -127,7 +127,9 @@ def _transient_reason(error: BaseException) -> str | None:
 class VerifierResponseError(ValueError):
     """Rejected review output. Never retain the rejected text in the error."""
 
-    def __init__(self, category: str):
+    def __init__(self, category: str, field: str | None = None):
+        self.field = field if field in {"score", "material_errors", "sentence", "cited_source",
+                                       "evidence_excerpt", "issue"} else None
         self.category = category if category in {
             "malformed_json", "missing_field", "unexpected_field", "invalid_value"
         } else "invalid_value"
@@ -142,7 +144,11 @@ def with_model_fallback(role: str, primary: str, call: Callable[[str], T], *, re
     # At most two switches, even when a typed HTTP 400 precedes bad output.
     bounded = role in {"Claim Verifier", "Claim repair"}
     if bounded:
-        chain = chain[:3]
+        # Existing deployments may still have the old writer list in their environment.
+        chain = list(dict.fromkeys(
+            "groq/openai/gpt-oss-120b" if model == "groq/llama-3.3-70b-versatile" else model
+            for model in chain
+        ))[:3]
     for index, model in enumerate(chain):
         attempts = 2 if retry and not bounded and index == 0 else 1
         for attempt in range(attempts):

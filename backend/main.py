@@ -246,14 +246,30 @@ def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: se
         for item in curate(sources, TARGET_SOURCES)
     ]
 
+
+def _curation_summary(audit: dict, ranked: list[dict], selected: set[str]) -> dict:
+    """Count replacements of failed top slots, excluding unrelated domain/DOI removals."""
+    leaders = {item["url"] for item in ranked[:TARGET_SOURCES]}
+    unavailable = {item["url"] for item in ranked
+                   if item.get("link_status") in {"dead", "unreachable_transient"}}
+    return {
+        **audit,
+        "selected": len(selected),
+        "backfilled": min(len(leaders & unavailable), len(selected - leaders)),
+        "outage_skipped": sum(item.get("link_status") == "unreachable_transient"
+                              and item["url"] not in selected for item in ranked),
+    }
+
+
 async def run_research_phase_task(session_id: int, topic: str):
+    audit = {}
     async with AsyncSessionLocal() as db:
         success = False
         try:
             if TOKEN_SAVER_MODE:
                 # â”€â”€ Token-Saver Mode Phase 1: 1 Planner LLM call + deterministic Python â”€â”€â”€â”€â”€â”€
                 with apify_session():
-                    result_str = await _run_research_phase_token_saver(topic)
+                    result_str = await _run_research_phase_token_saver(topic, audit)
                     sources = parse_dossier_to_sources(session_id, result_str, excluded_urls=EXCLUDED_SEARCH_URLS)
             else:
                 crew = HierarchicalResearchCrew(Path(__file__).resolve().parent.parent)
@@ -263,15 +279,19 @@ async def run_research_phase_task(session_id: int, topic: str):
                     pool = search_pool()
                     pool_rows = [dict(meta, url=url) if isinstance(meta, dict) else {"title": meta, "url": url}
                                  for url, meta in pool.items()]
-                    checked = await check_candidates(pool_rows)
+                    checked = await check_candidates(pool_rows, audit)
                     pool.clear()
                     pool.update((row["url"], row) for row in checked)
                     sources = parse_dossier_to_sources(session_id, str(result), excluded_urls=EXCLUDED_SEARCH_URLS)
+
+                    audit.update(_curation_summary(audit, pool_rows, {s.url for s in sources}))
 
             session = await db.get(ResearchSession, session_id)
             if not session:
                 return
 
+            # Persist before approval so a restart or a later verifier failure retains the audit.
+            session.claim_verification = {"diagnostics": {"liveness_summary": audit}}
             db.add_all(sources)
             await db.commit()
             success = True
@@ -303,7 +323,7 @@ async def run_research_phase_task(session_id: int, topic: str):
             await db.commit()
 
 
-async def _run_research_phase_token_saver(topic: str) -> str:
+async def _run_research_phase_token_saver(topic: str, audit: dict | None = None) -> str:
     """Plan once, rank Tavily results in Python, then enrich only the leaders."""
     raw_planner = await asyncio.to_thread(_run_planner, topic)
     queries = _parse_planner_queries(raw_planner, topic)
@@ -341,7 +361,8 @@ async def _run_research_phase_token_saver(topic: str) -> str:
         return -authority_rank(c["url"], c["title"]), score
 
     candidates.sort(key=score_candidate, reverse=True)
-    candidates = await check_candidates(candidates)
+    ranked = candidates
+    candidates = await check_candidates(ranked, audit)
     # Collapse mirrors before spending crawl slots or applying the publisher cap.
     top_sources = curate(candidates, TARGET_SOURCES)
 
@@ -354,6 +375,8 @@ async def _run_research_phase_token_saver(topic: str) -> str:
         # Enrichment can reveal a shared DOI. Refill from the original pool.
         top_sources = curate(top_sources + candidates, TARGET_SOURCES)
 
+    if audit is not None:
+        audit.update(_curation_summary(audit, ranked, {item["url"] for item in top_sources}))
     lines = []
     for i, c in enumerate(top_sources, 1):
         snippet = c["snippet"]
@@ -620,6 +643,9 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
                 # even if the file write failed or the file isn't visible to the frontend container.
                 if final_content.strip():
                     session.final_report = final_content
+                    saved = (getattr(session, "claim_verification", None) or {}).get("diagnostics", {})
+                    if "liveness_summary" in saved:
+                        verification["diagnostics"]["liveness_summary"] = saved["liveness_summary"]
                     session.claim_verification = verification
                     # Keep Article row in sync (dedupe by session_id)
                     existing_article = await db.execute(
@@ -764,7 +790,11 @@ async def approve_sources(session_id: int, data: SourceApprove, background_tasks
             })
 
     session.status = "writing"
-    session.claim_verification = None
+    # Remove any previous draft results, retaining this approval pool's liveness audit.
+    saved = (getattr(session, "claim_verification", None) or {}).get("diagnostics", {})
+    session.claim_verification = (
+        {"diagnostics": {"liveness_summary": saved["liveness_summary"]}} if "liveness_summary" in saved else None
+    )
     session.special_instructions = data.special_instructions
     await db.commit()
 

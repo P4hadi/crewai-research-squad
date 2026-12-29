@@ -230,6 +230,9 @@ def model_reply(content):
 
 
 @pytest.mark.parametrize("content,score,state", [
+    ('{"score":"9/10","material_errors":[]}', 9, "completed"),
+    ('{"score":"95/100","material_errors":[]}', 9.5, "completed"),
+    ('{"score":"92%","material_errors":[]}', 9.2, "completed"),
     ('```json\n{"score":"8.5","material_errors":[]}\n```', 8.5, "needs_review"),
     ('{"metadata":{"provider":"fixture"},"review":{"score":"9.25","material_errors":null}}', 9.25, "completed"),
     ('JSON: {"score":10,"material_errors":[]}', 10, "completed"),
@@ -247,7 +250,7 @@ def test_normalized_fallback_review(monkeypatch, content, score, state):
     ("", "malformed_json"), (None, "malformed_json"), ("{", "malformed_json"),
     ("{}", "missing_field"), ('{"score":10}', "missing_field"),
     ('{"material_errors":[]}', "missing_field"),
-    ('{"score":"9/10","material_errors":[]}', "invalid_value"),
+    ('{"score":"9/11","material_errors":[]}', "invalid_value"),
     ('{"score":true,"material_errors":[]}', "invalid_value"),
     ('{"score":11,"material_errors":[]}', "invalid_value"),
     ('{"score":5,"score":10,"material_errors":[]}', "invalid_value"),
@@ -287,3 +290,65 @@ def test_verifier_stops_after_two_switches(monkeypatch):
     assert complete.call_count == 3 and result["review_status"] == "review_unavailable"
     assert [a["error_subtype"] for a in result["diagnostics"]["failed_attempts"]] == [
         "malformed_json", "missing_field", "invalid_value"]
+
+
+@pytest.mark.parametrize("n", ["198025.76", "1128.14", "1,98,025.76"])
+def test_crore_amounts_keep_pdf_header_scale(n):
+    assert not checks(f"Expense was {n} crores", f"(In {chr(96)} crores) Actual 2024-25 {n} ...")
+    assert not checks(f"Expense was Rs. {n} crores", f"Allocated \u20b9{n} crore.")
+    assert checks(f"Expense was {n} crores", f"Expense was {n} lakh.")[0]["check_type"] == "scale"
+
+
+@pytest.mark.parametrize("term", ["exceeded", "exceeding", "over", "more than", "above"])
+def test_equivalent_lower_bounds(term):
+    assert not checks(f"Pay {term} 50%", "Pay was over 50%.")
+    assert checks("Pay was 50%", f"Pay {term} 50%.")[0]["check_type"] == "dropped_bound"
+
+
+def test_verifier_normalizes_only_explicit_scales_and_single_source():
+    errors = [{"sentence": "Confidential paper [1].", "cited_source": "[1]",
+               "evidence_excerpt": "Sensitive excerpt.", "issue": "Check scope."}]
+    import json
+
+    validated = verifier._parse_review(json.dumps({"score": "85/100", "material_errors": errors}),
+                                       errors[0]["sentence"], {1: {"excerpt": errors[0]["evidence_excerpt"]}})
+    assert validated.score == 8.5 and validated.material_errors[0].cited_source == 1
+    with pytest.raises(ValueError):
+        verifier._parse_review('{"score":85,"material_errors":[]}', "", {})
+
+
+def test_default_and_legacy_verifier_chains(monkeypatch):
+    from backend.agents import crew_agents
+    monkeypatch.setenv("GROQ_API_KEY", "test")
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
+    for chain in (None, "gemini/test-lite,groq/llama-3.3-70b-versatile,groq/openai/gpt-oss-120b"):
+        if chain is None:
+            monkeypatch.delenv("WRITER_FALLBACK_MODELS", raising=False)
+        else:
+            monkeypatch.setenv("WRITER_FALLBACK_MODELS", chain)
+        seen = []
+
+        def attempt(model):
+            seen.append(model)
+            if len(seen) < 3:
+                raise TimeoutError()
+            return "done"
+
+        assert crew_agents.with_model_fallback("Claim Verifier", "groq/openai/gpt-oss-20b", attempt) == "done"
+        assert "groq/llama-3.3-70b-versatile" not in seen
+        assert seen[-1] == "groq/openai/gpt-oss-120b"
+
+
+def test_invalid_score_diagnostic_has_safe_field_only():
+    with pytest.raises(ValueError) as failure:
+        verifier._parse_review('{"score":"private text","material_errors":[]}', "", {})
+    diagnostic = verifier._failure(failure.value)
+    assert diagnostic["validation_field"] == "score"
+    assert "private text" not in str(diagnostic)
+
+
+def test_lakh_crore_rupee_conversions():
+    assert not checks("The cost was Rs 1 lakh crore", "The cost was \u20b91,00,000 crores.")
+    assert not checks("Expenses exceeded 50%", "Expenses were above 50%.")
+    assert checks("Expenses fell below 50%", "Expenses exceeded 50%.")[0]["check_type"] == "comparator"
+    assert checks("Expenses were 198025.76", "Expenses were 198025.76 crore.")[0]["check_type"] == "scale"

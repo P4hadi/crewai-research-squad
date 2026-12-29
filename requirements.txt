@@ -16,3 +16,4 @@ beautifulsoup4>=4.12.0
 apify-client>=1.6.0
 tenacity>=8.2.0
 fpdf2>=2.7.8
+pdfminer.six>=20251230
