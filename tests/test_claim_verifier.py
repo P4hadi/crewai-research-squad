@@ -200,6 +200,10 @@ def test_repair_validation_inside_fallback(monkeypatch, bad, subtype, caplog):
     assert attempt["stage"] == "repair" and attempt["model"] == "gemini/primary"
     assert attempt["provider"] == "gemini" and attempt["error_subtype"] == subtype
     assert attempt["error_type"] == "ValidationError" and attempt["http_status"] is None
+    assert attempt["repair_validation_reason"] == {
+        "malformed_json": "malformed_json", "missing_field": "missing_revised_text",
+        "unexpected_field": "malformed_edit_schema",
+    }.get(subtype, "altered_citation" if "[2]" in bad else "replacement_count_mismatch")
     for secret in ("Private evidence", "Private report", "Private reason", "private report"):
         assert secret not in json.dumps(review["diagnostics"]) and secret not in caplog.text
 
@@ -271,3 +275,20 @@ def test_repair_failure_shares_attempt_history_with_review(monkeypatch):
     assert body == draft(original) and ask.call_count == 5
     assert [entry["stage"] for entry in result["diagnostics"]["failed_attempts"]] == [
         "review", "repair", "repair", "repair"]
+
+
+def test_local_repair_accepts_wrapping_and_adjacent_merge_only():
+    first, second = "Short result [1].", "Another claim [2]."
+    claims = [verifier.Claim(sentence=sentence, cited_source=i, evidence_excerpt="Proof", issue="Scope")
+              for i, sentence in enumerate((first, second), 1)]
+    merged = "Two findings\nwith limited scope [ 1, 2 ]."
+    report = draft(first + " " + second)
+    assert verifier._apply_repair(report, claims, 2, [merged]) == draft("Two findings with limited scope [1, 2].")
+    for edit, reason in [("Changed [1].", "altered_citation"), ("Bad [1, 2, 9].", "altered_citation"),
+                         ("## Heading [1, 2]", "altered_structure"), (" ", "missing_revised_text")]:
+        with pytest.raises(verifier.RepairValidationError) as caught:
+            verifier._apply_repair(report, claims, 2, [edit])
+        assert verifier._failure(caught.value)["repair_validation_reason"] == reason
+    with pytest.raises(verifier.RepairValidationError) as mismatch:
+        verifier._apply_repair(draft(first + " Unflagged text. " + second), claims, 2, [merged])
+    assert mismatch.value.reason == "replacement_count_mismatch"

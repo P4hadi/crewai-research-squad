@@ -63,12 +63,18 @@ def load_report(name):
     return body, evidence
 
 
-def replay(name):
+def replay(name, *, style_lines=None):
     body, evidence = load_report(name)
     found = {}
     for flag in quantity_flags(body, evidence):
         line = body[:body.index(flag["sentence"])].count("\n") + 1
         found.setdefault((line, flag["check_type"]), []).append(flag)
+    # Style violations are separate from the original factual audit units.
+    for line, kind in list(found):
+        if kind == "written_statistic":
+            if style_lines is not None:
+                style_lines.add(line)
+            del found[line, kind]
     errors = ERRORS[name]
     hits = errors.keys() & found.keys()
     missed = errors.keys() - hits
@@ -90,7 +96,11 @@ def main():
     print("-----------------------------------------------------------")
     details = []
     for name, errors in ERRORS.items():
-        hits, missed, wrong, other, found = replay(name)
+        style_lines = set()
+        hits, missed, wrong, other, found = replay(name, style_lines=style_lines)
+        if style_lines:
+            details.append(f"{name} statistics written in words (separate from factual scoring): "
+                           + ", ".join(f"L{line}" for line in sorted(style_lines)))
         tp, fn, fp = len(hits), len(missed), len(wrong)
         print(f"{name:12} {tp:2}   {fn:2}   {fp:2}   {ratio(tp, tp+fp):>9}   {ratio(tp, tp+fn):>6}   {len(other):2}")
         for key in sorted(missed):

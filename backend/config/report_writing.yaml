@@ -29,13 +29,17 @@ report_writing_task:
     prose with their dates and qualifiers. For comparisons use the same endpoint
     and population on both sides. If endpoints differ, explain why a direct
     comparison would mislead. Keep the unit and denominator in the outcome cell.
-    Keep row
-    labels in Dimension. In Measured outcome give a number and unit or a specific
-    comparative result. Put the site, date, intervention stage and caveats in Scope
-    and status. Omit rows without evidence. Do not place placeholder text in cells.
+    Prioritize Tier 1 and Tier 2 primary empirical outcomes such as learning gains,
+    retention changes, error rates or effect sizes. Exclude secondary roundups,
+    adoption counts, sample sizes, survey response rates and prescribed design
+    weights as standalone outcomes. Define the metric and give its baseline or
+    comparator in Measured outcome whenever supplied. Omit unsupported comparisons.
+    Put the institution, geography, period, sample size and design in Scope and status.
     BELOW the table, write three analytical paragraphs of about 110 words each
     (320–400 words total, two or three paragraphs). Cite [n] independently in EVERY
     paragraph below the table. A citation in a table never substitutes for prose citations.
+    Beside each comparison discuss concrete methodological limitations and any
+    contrary findings in the evidence. Explain how these affect the inference.
     Explain how the systems or mechanisms differ and why the comparison matters.
 
     ## Implementation Challenges & Practical Solutions
@@ -47,6 +51,21 @@ report_writing_task:
     identify limitations and give a bounded outlook. Cite BOTH paragraphs.
 
     Evidence rules for all five sections:
+    - Anchor EVERY empirical figure in prose and table to the year or period,
+      geography or institution and sample size (N) wherever the cited excerpt gives
+      them. Preserve K-12 vs university, hybrid vs fully remote and single-firm vs
+      national scope. Never infer missing dates or sample sizes.
+    - Use exact numerals for all statistics, percentages, decimals and p-values,
+      including bounds and precision (78%, 0.26, p < 0.001). Never spell out
+      numbers or pad decimals, e.g. 33% must stay 33%. Avoid repeating the same
+      metric block across the abstract, findings, comparison and conclusion.
+    - Use separate sentences and citations for distinct endpoints or populations
+      (usage frequency vs integrity ratings, UK vs US). Attach each p-value only
+      to its tested endpoint. Preserve indirect attribution with "summarizing X"
+      or "citing Y" when a review or news source reports another study.
+    - Surveys, observational associations, viewpoints and conceptual work cannot
+      establish causality. Avoid "proves", "guarantees", "eliminates" and "directly
+      causes" for these designs. Distinguish randomized effects from associations.
     - Copy quantities exactly, including comma grouping, decimals and scale suffixes.
       A product name is not a measured parameter count. Omit ambiguous quantities.
     - Keep "expects", "targets", "plans" or "projected" directly beside forecasts
@@ -70,7 +89,7 @@ report_writing_task:
       than" and "less than" bounds. Distinguish forecasts from measurements.
     - Never invent figures, mechanisms, timelines or causal claims. Explain implications
       through comparisons of cited evidence. Avoid repetition and generic filler.
-    - Use only numeric bracket citations, no URLs, author names, source titles, or
+    - Use only numeric bracket citations, no URLs, bibliographic bylines, source titles, or
       references to snippets or the writing process. Check each table row against its source.
     - Stop immediately after the second conclusion paragraph. Python appends ## References.
   expected_output: >

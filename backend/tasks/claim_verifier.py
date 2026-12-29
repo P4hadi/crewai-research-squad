@@ -15,7 +15,7 @@ from backend.agents.crew_agents import (
     with_model_fallback, writer_model,
 )
 from backend.tasks.quantity_checks import quantity_flags, undated_population_stat
-from backend.tasks.crew_tasks import citation_ids, report_guardrail
+from backend.tasks.crew_tasks import NUMERIC_CITATION, citation_ids, report_guardrail
 from backend.tools.search_tools import WRITER_SNIPPET_CHARS, authority_tier
 
 logger = logging.getLogger(__name__)
@@ -186,11 +186,24 @@ def _ask(model: str, prompt: str, payload: dict, *, validate_repair=None) -> Rev
     return with_model_fallback(role, model, call)
 
 
+class RepairValidationError(VerifierResponseError):
+    """Expose only fixed reason codes, never rejected edits or guardrail messages."""
+
+    def __init__(self, reason: str, category: str = "invalid_value"):
+        super().__init__(category)
+        self.reason = reason if reason in {
+            "replacement_count_mismatch", "altered_citation", "missing_revised_text",
+            "report_validation_failed", "malformed_edit_schema", "altered_structure",
+            "ambiguous_edit", "malformed_json",
+        } else "malformed_edit_schema"
+
+
 def _failure(exc: Exception) -> dict:
     # Never serialize a provider message, body, headers or failed_generation.
     if isinstance(exc, VerifierResponseError):
         return {"error_type": "ValidationError", "http_status": None, "error_code": None,
                 "error_subtype": exc.category, "validation_category": exc.category,
+                **({"repair_validation_reason": exc.reason} if isinstance(exc, RepairValidationError) else {}),
                 **({"validation_field": exc.field} if exc.field else {})}
     status, subtype = provider_error(exc)
     kind = type(exc).__name__
@@ -349,39 +362,75 @@ def _repair(body: str, claims: list[Claim], evidence: dict) -> str:
         edits.append({"sentence": claim.sentence, "excerpts": excerpts, "issue": claim.issue})
 
     def validate(raw: str) -> str:
-        answer = _response_object(raw)
+        try:
+            answer = _response_object(raw)
+        except VerifierResponseError as exc:
+            raise RepairValidationError(exc.category, exc.category) from None
         if set(answer) == {"result"} and isinstance(answer["result"], dict):
             answer = answer["result"]
         if "replacements" not in answer:
-            raise VerifierResponseError("missing_field")
+            raise RepairValidationError("missing_revised_text", "missing_field")
         if set(answer) != {"replacements"}:
-            raise VerifierResponseError("unexpected_field")
+            raise RepairValidationError("malformed_edit_schema", "unexpected_field")
         return _apply_repair(body, claims, len(evidence), answer["replacements"])
 
     return _ask(writer_model(), REPAIR_PROMPT, {"edits": edits}, validate_repair=validate)
 
 
 def _apply_repair(body: str, claims: list[Claim], source_count: int, replacements: list[str]) -> str:
-    if not isinstance(replacements, list) or len(replacements) != len(claims):
-        raise VerifierResponseError("invalid_value")
+    if not isinstance(replacements, list):
+        raise RepairValidationError("malformed_edit_schema")
+    originals = [claim.sentence for claim in claims]
+    # Only an uninterrupted run of flagged prose has an unambiguous many-to-one mapping.
+    if len(replacements) == 1 and len(originals) > 1:
+        merged = re.compile(r"[ \t]+".join(map(re.escape, originals)))
+        match = merged.search(body)
+        if not match or "|" in match[0]:
+            raise RepairValidationError("replacement_count_mismatch")
+        originals = [match[0]]
+    if len(replacements) != len(originals):
+        raise RepairValidationError("replacement_count_mismatch")
+
     patches = []
-    for claim, replacement in zip(claims, replacements):
-        if not isinstance(replacement, str) or not replacement.strip() or "\n" in replacement or "\r" in replacement:
-            raise VerifierResponseError("invalid_value")
-        if citation_ids(claim.sentence) != citation_ids(replacement):
-            raise VerifierResponseError("invalid_value")
-        start = body.index(claim.sentence)
-        patches.append((start, start + len(claim.sentence), replacement.strip()))
+    for original, replacement in zip(originals, replacements):
+        if not isinstance(replacement, str):
+            raise RepairValidationError("malformed_edit_schema")
+        replacement = replacement.strip()
+        if not replacement:
+            raise RepairValidationError("missing_revised_text")
+        # Normalize only whitespace inside otherwise well-formed numeric citations.
+        replacement = re.sub(r"\[\s*(\d+(?:\s*,\s*\d+)*)\s*\]",
+                             lambda m: "[" + ", ".join(n.strip() for n in m[1].split(",")) + "]",
+                             replacement)
+        if re.search(r"\n\s*\n|(?:^|\n)\s*(?:#|[-*]\s|\d+\.\s)", replacement):
+            raise RepairValidationError("altered_structure")
+        if "|" in original or "|" in replacement:
+            original_cells = [citation_ids(cell) for cell in original.split("|")]
+            revised_cells = [citation_ids(cell) for cell in replacement.split("|")]
+            if ("\n" in replacement or "\r" in replacement
+                    or original.startswith("|") != replacement.startswith("|")
+                    or original.endswith("|") != replacement.endswith("|")
+                    or original_cells != revised_cells):
+                raise RepairValidationError("altered_structure")
+        replacement = " ".join(replacement.splitlines())
+        ids = citation_ids(replacement)
+        if (ids != citation_ids(original) or any(i < 1 or i > source_count for i in ids)
+                or re.search(r"\[[^\]]*\d[^\]]*\]", NUMERIC_CITATION.sub("", replacement))):
+            raise RepairValidationError("altered_citation")
+        if not re.search(r"\w", NUMERIC_CITATION.sub("", replacement)):
+            raise RepairValidationError("missing_revised_text")
+        start = body.index(original)
+        patches.append((start, start + len(original), replacement))
     # Right-to-left offsets keep replacements local even when sentence lengths change.
     boundary = len(body)
     for start, end, replacement in sorted(patches, reverse=True):
         if end > boundary:
-            raise ValueError("Overlapping edits")
+            raise RepairValidationError("ambiguous_edit")
         body = body[:start] + replacement + body[end:]
         boundary = start
     valid, result = report_guardrail(SimpleNamespace(raw=body), source_count)
     if not valid:
-        raise VerifierResponseError("invalid_value")
+        raise RepairValidationError("report_validation_failed")
     return result
 
 

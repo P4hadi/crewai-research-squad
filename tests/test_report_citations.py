@@ -44,6 +44,16 @@ class ReportCitationTests(unittest.TestCase):
         self.assertIn("unapproved citations [99]", message)
         self.assertNotIn("missing sources", message)
 
+    def test_outcomes_require_more_than_study_size(self):
+        report = grouped_report().replace("| Metric |", "| Measured outcome |")
+        for cell in ("30 individuals", "N=6,031 casenotes across 100 cases", "Response rate of 78%", "65% responded"):
+            valid, issue = report_guardrail(SimpleNamespace(raw=report.replace("Accuracy 89%", cell)), 10)
+            self.assertFalse(valid, cell)
+            self.assertIn("sample size or survey participation", issue)
+        for cell in ("Growth rate of 1.87", "Resignations fell 33%", "N=30 individuals, accuracy 82%"):
+            valid, issue = report_guardrail(SimpleNamespace(raw=report.replace("Accuracy 89%", cell)), 10)
+            self.assertTrue(valid, issue)
+
     def test_dimensionless_outcome_and_period_feedback(self):
         report = grouped_report().replace("| Metric | Source |", "| Dimension | Measured outcome | Scope | Source |").replace(
             "| --- | --- |", "| --- | --- | --- | --- |").replace(

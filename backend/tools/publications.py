@@ -26,7 +26,7 @@ def curate(candidates: list[dict], limit: int) -> list[dict]:
     for item in candidates:
         url = item["url"]
         host = urlsplit(url).hostname or ""
-        if blocked_url(url) or url in rejected_pages():
+        if authority_rank(url, item.get("title")) > 3 or blocked_url(url) or url in rejected_pages():
             continue
         snippet = item.get("snippet") or ""
         title = clean_title(item.get("title"), url, snippet)

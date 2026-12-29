@@ -110,7 +110,9 @@ def test_pdf_review_subject():
 def test_saved_reports_replay_offline():
     from eval_runs.replay_checks import ERRORS, replay
     for name, labels in ERRORS.items():
-        caught, missed, wrong, extra, findings = replay(name)
+        style_lines = set()
+        caught, missed, wrong, extra, findings = replay(name, style_lines=style_lines)
+        assert style_lines == ({8, 10, 22, 24, 29, 31} if name == "holdout" else set())
         assert caught | missed == set(labels)
         assert not wrong and not extra
         if name == "iter_3":
@@ -352,3 +354,29 @@ def test_lakh_crore_rupee_conversions():
     assert not checks("Expenses exceeded 50%", "Expenses were above 50%.")
     assert checks("Expenses fell below 50%", "Expenses exceeded 50%.")[0]["check_type"] == "comparator"
     assert checks("Expenses were 198025.76", "Expenses were 198025.76 crore.")[0]["check_type"] == "scale"
+
+
+@pytest.mark.parametrize("claim,source,kind", [
+    ("Attrition fell 33.0%", "Attrition fell 33%.", "precision"),
+    ("Usage was sixty-eight percent", "Usage was 68%.", "written_statistic"),
+    ("The coefficient was zero point two six", "The coefficient was 0.26.", "written_statistic"),
+    ("The gain was twelve point eighty-three percent", "The gain was 12.83%.", "written_statistic"),
+    ("This proves that hours fell", "A cross-sectional survey reported an association.", "causal_overclaim"),
+    ("This guarantees retention", "Conceptual framework.", "causal_overclaim"),
+    ("The design establishes causality", "An observational association.", "causal_overclaim"),
+    ("This directly causes resignations", "A survey.", "causal_overclaim"),
+])
+def test_statistical_grounding(claim, source, kind):
+    flag, = checks(claim, source)
+    assert flag["check_type"] == kind and flag["cited_source"] == 1
+
+
+@pytest.mark.parametrize("claim,source", [
+    ("Attrition fell 33%", "Attrition fell 33%."),
+    ("Usage was 60.0%", "Usage was 60.0%."),
+    ("The coefficient was 0.26, p < 0.001", "The coefficient was 0.26, p < 0.001."),
+    ("The survey does not prove that work improved", "A survey found a correlation."),
+    ("This proves that output rose", "A randomized controlled trial of survey participants."),
+])
+def test_exact_statistics_and_qualified_language(claim, source):
+    assert not checks(claim, source)

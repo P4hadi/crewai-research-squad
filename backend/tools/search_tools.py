@@ -94,7 +94,12 @@ def rejected_destination(requested: str, result: dict) -> bool:
 
 
 def authority_rank(url: str, title: str = "") -> int:
-    host = (urlsplit(url).hostname or "").rstrip(".")
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").rstrip(".")
+    if (matches_domain(host, {"mental-momentum.ai"})
+            or (not matches_domain(host, INSTITUTIONAL_DOMAINS)
+                and re.search(r"/[a-z]{2}-[a-z]{2}/[^?#]*(?:statistics|stats)\b", parsed.path, re.I))):
+        return 4
     if matches_domain(host, {"academia.edu", "researchgate.net", "thewrap.com", "variety.com",
                              "mashable.com", "businessinsider.com"}):
         return 3
@@ -110,7 +115,7 @@ def authority_rank(url: str, title: str = "") -> int:
 
 def authority_tier(url: str, title: str = "") -> str:
     return {1: "Tier 1: Institutional", 2: "Tier 2: Trade/Research",
-            3: "Tier 3: Secondary"}[authority_rank(url, title)]
+            3: "Tier 3: Secondary", 4: "Tier 4: Summary/roundup"}[authority_rank(url, title)]
 
 
 MIN_SOURCES = max(1, min(10, int(os.getenv("MIN_SOURCES", "5"))))
@@ -182,7 +187,7 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
     def body_fragment(value: str) -> bool:
         # PDF text layers can retain multiple discretionary breaks in a single sentence.
         return bool(generic.match(value.strip("#* ")) or noise.search(value) or re.search(
-            r"\b(?:in|of|for|the|to|with|including|fostering|promoting|enabling|supporting|building|through|among)$",
+            r"\b(?:is|are|was|were|in|of|for|the|to|with|and|on|including|fostering|promoting|enabling|supporting|building|through|among)$",
             value.rstrip(" .,:;"), re.I) or len(re.findall(r"\b[a-z]{2,}-[a-z]{3,}\b", value)) >= 2
                     and re.search(r"\b(?:this (?:study|paper|research)|as follows|we (?:will|propose))\b", value, re.I))
 
@@ -398,22 +403,31 @@ def first_page_metadata(data: bytes) -> dict:
     """Read one bounded PDF page in memory. A partial or encrypted file can still be live."""
     from io import BytesIO
     from pdfminer.high_level import extract_pages
-    from pdfminer.layout import LTTextContainer
+    from pdfminer.layout import LTChar, LTTextContainer
 
     try:
         page = next(extract_pages(BytesIO(data), maxpages=1, caching=False))
-        lines = [line.get_text().strip() for box in page if isinstance(box, LTTextContainer)
-                 for line in box if line.get_text().strip()]
+        lines, sizes = [], []
+        for box in page:
+            if not isinstance(box, LTTextContainer):
+                continue
+            for line in box:
+                if line.get_text().strip():
+                    lines.append(line.get_text().strip())
+                    sizes.append(max((c.size for c in line if isinstance(c, LTChar)), default=0)
+                                 if isinstance(line, LTTextContainer) else 0)
     except Exception:
         # Do not log parser exceptions containing document text.
         return {}
-    return pdf_heading_metadata(lines)
+    return pdf_heading_metadata(lines, sizes)
 
 
-def pdf_heading_metadata(lines: list[str]) -> dict:
+def pdf_heading_metadata(lines: list[str], sizes: list[float] | None = None) -> dict:
     """Skip cover labels and issue headers. Stop before body text and references."""
     tags = {}
-    for line in lines[:40]:
+    dangling = re.compile(r"(?i)\b(?:is|are|was|were|of|in|for|to|with|and|the|on)$|:$")
+    for index, line in enumerate(lines[:40]):
+        line = display_title(line.strip())
         if re.match(r"(?i)^(?:abstract|introduction|references)\b", line):
             break
         if re.match(r"(?i)^(?:doi:|https?://doi.org/)", line):
@@ -434,7 +448,24 @@ def pdf_heading_metadata(lines: list[str]) -> dict:
         if re.search(r"(?i)\b(?:vol\.?|issue)\s*\d+|(?:19|20)\d{2}\s*$", line) and re.search(
                 r"(?i)\b(?:journal|proceedings|vol\.?|issue)\b", line):
             continue
-        if "title" not in tags and len(line.split()) >= 2 and not line.endswith("."):
+        if "title" in tags or not line or line.endswith("."):
+            continue
+        if not clean_title(line, "") and not dangling.search(line):
+            continue
+        # Join adjacent display lines only. Without font data require a dangling first line.
+        for j in range(index + 1, min(index + 4, len(lines))):
+            continuation = lines[j].strip()
+            if not continuation or re.match(
+                    r"(?i)^(?:abstract|keywords?|authors?|by|published|doi|issn|journal of|volume|https?|introduction)\b",
+                    continuation) or continuation.endswith("."):
+                break
+            if sizes and sizes[index]:
+                if not 0.9 <= sizes[j] / sizes[index] <= 1.1:
+                    break
+            elif not dangling.search(line):
+                break
+            line += " " + continuation
+        if len(line.split()) >= 2:
             heading = clean_title(line, "")
             if heading:
                 tags["title"] = heading
