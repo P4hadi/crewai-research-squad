@@ -126,7 +126,7 @@ def test_writer_exports_only_cited_approvals(monkeypatch, tmp_path):
     asyncio.run(main.run_writing_phase_task(21, "Study", sources))
     assert session.status == "completed"
     assert session.claim_verification["diagnostics"] == {
-        "git_commit": main.BUILD_COMMIT, "review_status": "review_unavailable",
+        "failed_attempts": [], "git_commit": main.BUILD_COMMIT, "review_status": "review_unavailable",
         "source_tier_counts": {"tier_1": 8, "tier_2": 0, "tier_3": 0},
     }
     text, refs = session.final_report.split("## References")

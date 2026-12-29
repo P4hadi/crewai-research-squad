@@ -4,8 +4,6 @@ FROM python:3.10-slim
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 ENV APP_HOME=/app
-ARG BUILD_COMMIT
-ENV BUILD_COMMIT=$BUILD_COMMIT
 
 WORKDIR $APP_HOME
 
@@ -18,6 +16,9 @@ RUN apt-get update && apt-get install -y \
 # Install Python dependencies
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+
+ARG BUILD_COMMIT
+ENV BUILD_COMMIT=$BUILD_COMMIT
 
 # Copy project files
 COPY . .
