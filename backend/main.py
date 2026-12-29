@@ -34,6 +34,7 @@ from backend.tools.search_tools import (
     blocked_url,
     authority_tier,
     authority_rank,
+    check_candidates,
     clean_title as _clean_title,
     clean_snippet,
     LAST_RESORT_DOMAINS,
@@ -45,8 +46,8 @@ from backend.tools.search_tools import (
     enrich_snippet,
     search_tavily_results,
 )
-from datetime import date, datetime, timezone
-from urllib.parse import unquote, urlsplit
+from datetime import datetime, timezone
+from .tools.bibliography import bibtex_entry, publication_year
 import subprocess
 from .models import SessionCreate, SourceResponse, SourceApprove, SessionStatus
 from .tasks.crew_tasks import NUMERIC_CITATION, citation_ids, prose_word_count
@@ -232,13 +233,16 @@ def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: se
             "title": meta.get("title"),
             "url": url,
             "snippet": meta.get("snippet") or block[:WRITER_SNIPPET_CHARS],
+            "citation_metadata": meta.get("citation_metadata") or {},
+            "link_status": meta.get("link_status"),
             "publication_ids": meta.get("publication_ids", ()),
             "published_date": meta.get("published_date"),
         })
 
     return [
         Source(session_id=session_id, title=item["title"], url=item["url"],
-               snippet=item["snippet"], publication_year=publication_year(item), status="pending")
+               snippet=item["snippet"], publication_year=publication_year({**item, **item["citation_metadata"]}),
+               link_status=item["link_status"], citation_metadata=item["citation_metadata"], status="pending")
         for item in curate(sources, TARGET_SOURCES)
     ]
 
@@ -255,6 +259,13 @@ async def run_research_phase_task(session_id: int, topic: str):
                 crew = HierarchicalResearchCrew(Path(__file__).resolve().parent.parent)
                 with apify_session():
                     result = await asyncio.to_thread(crew.run_research_phase, topic)
+                    # Crew searches can contain verified alternates outside the dossier.
+                    pool = search_pool()
+                    pool_rows = [dict(meta, url=url) if isinstance(meta, dict) else {"title": meta, "url": url}
+                                 for url, meta in pool.items()]
+                    checked = await check_candidates(pool_rows)
+                    pool.clear()
+                    pool.update((row["url"], row) for row in checked)
                     sources = parse_dossier_to_sources(session_id, str(result), excluded_urls=EXCLUDED_SEARCH_URLS)
 
             session = await db.get(ResearchSession, session_id)
@@ -330,12 +341,14 @@ async def _run_research_phase_token_saver(topic: str) -> str:
         return -authority_rank(c["url"], c["title"]), score
 
     candidates.sort(key=score_candidate, reverse=True)
+    candidates = await check_candidates(candidates)
     # Collapse mirrors before spending crawl slots or applying the publisher cap.
     top_sources = curate(candidates, TARGET_SOURCES)
 
     if os.getenv("APIFY_API_TOKEN", "").strip():
         # Dispatch one page at a time so a 402 can prevent the next paid run.
-        for source in top_sources[:APIFY_MAX_URLS]:
+        reachable = [row for row in top_sources if row["link_status"] == "ok"]
+        for source in reachable[:APIFY_MAX_URLS]:
             await _enrich_source(source)
 
         # Enrichment can reveal a shared DOI. Refill from the original pool.
@@ -350,6 +363,8 @@ async def _run_research_phase_token_saver(topic: str) -> str:
             "snippet": snippet,
             "publication_ids": c["publication_ids"],
             "published_date": c.get("published_date"),
+            "link_status": c.get("link_status"),
+            "citation_metadata": c.get("citation_metadata", {}),
         }
         VERIFIED_SEARCH_URLS.add(c["url"])
         lines.append(
@@ -471,49 +486,6 @@ def writer_evidence(sources: list[dict], model: str) -> str:
     return render(low, True)
 
 
-def publication_year(source: dict) -> str | None:
-    year = r"((?:19|20)\d{2})"
-    for key in ("publication_year", "year", "published_date", "publication_date", "datePublished"):
-        match = re.search(r"\b" + year + r"\b", str(source.get(key) or ""))
-        if match:
-            return match[1]
-    # Study periods and forecast horizons in free text are not publication dates.
-    match = re.search(
-        r"\b(?:released|first published|published(?: online)?|publication date)\s*[:,-]?\s*"
-        r"(?:(?:in|on)\s+)?(?:(?:[A-Za-z]{3,9}|\d{1,2})[ ,/-]+){0,3}" + year + r"\b",
-        source.get("snippet") or "", re.I)
-    if match:
-        return match[1]
-    url = urlsplit(source.get("url") or "")
-    path = unquote(url.path)
-    if url.hostname in {"arxiv.org", "www.arxiv.org"}:
-        arxiv = re.fullmatch(r"/(?:abs|pdf|html)/(\d{2})(?:0[1-9]|1[0-2])\.\d{4,5}(?:v\d+)?(?:\.pdf)?/?", path)
-        if arxiv:
-            return "20" + arxiv[1]
-    match = re.search(r"/" + year + r"[-/](?:0?[1-9]|1[0-2])(?:[-/]|$)", path)
-    if not match:
-        match = re.search(r"(?i)(?:^|[-_/])(?:0?[1-9]|[12]\d|3[01])[-_]"
-                          r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[-_]"
-                          + year + r"(?=[._/-]|$)", path)
-    if not match:
-        # Conference IDs in filenames, excluding ordinary study-period slugs.
-        match = re.search(r"(?:^|[_-])[A-Z]{3,12}_" + year + r"(?=[_.-]|$)", path.rsplit("/", 1)[-1])
-    if not match:
-        match = re.search(r"\bUpdated\s*:\s*" + year + r"\b", source.get("snippet") or "", re.I)
-    return match[1] if match else None
-
-
-def bibtex_entry(source: dict) -> str:
-    title = source["title"]
-    key = re.sub(r"[^a-z0-9]", "", title.lower().split()[0]) if title.split() else "source"
-    year = publication_year(source)
-    lines = [f"@misc{{{key or 'source'}_{source['citation_num']},", f"  title = {{{title}}},",
-             f"  howpublished = {{\\url{{{source['url']}}}}},"]
-    if year:
-        lines.append(f"  year = {{{year}}},")
-    return "\n".join([*lines, f"  note = {{Accessed: {date.today().isoformat()}}}", "}"])
-
-
 def build_commit() -> str | None:
     revision = os.getenv("BUILD_COMMIT", "")
     if re.fullmatch(r"[a-fA-F0-9]{7,40}", revision):
@@ -630,7 +602,8 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
                 # NEW: Generate BibTeX file for the approved sources (best-effort)
                 try:
                     bib_file = str(Path(output_file).with_suffix(".bib"))
-                    bib_entries = [bibtex_entry(source) for source in citable_sources]
+                    used_keys = set()
+                    bib_entries = [bibtex_entry(source, used_keys) for source in citable_sources]
                     if bib_entries:
                         with open(bib_file, "w", encoding="utf-8") as f:
                             f.write("\n\n".join(bib_entries))
@@ -783,6 +756,7 @@ async def approve_sources(session_id: int, data: SourceApprove, background_tasks
         source.status = "approved" if sid in selected else "rejected"
         if sid in selected:
             approved_sources_data.append({
+                **(source.citation_metadata or {}),
                 "publication_year": source.publication_year,
                 "title": source.title,
                 "snippet": source.snippet,

@@ -1,15 +1,24 @@
 """Tavily discovery and extraction with optional, bounded Apify enrichment."""
 
+import asyncio
+import ipaddress
+import socket
 import os
 import logging
+import re
+
+import aiohttp
+from bs4 import BeautifulSoup
+
 from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Event
 from typing import Dict
 from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
+
+from .bibliography import citation_metadata, display_title
 from crewai.tools import tool
 import requests
-import re
 from dotenv import load_dotenv
 from tenacity import retry, stop_after_attempt, wait_exponential
 
@@ -32,7 +41,7 @@ DEFAULT_BLOCKED_DOMAINS = LAST_RESORT_DOMAINS | {
 }
 
 INSTITUTIONAL_DOMAINS = {
-    "arxiv.org", "nature.com", "science.org", "ieee.org", "acm.org", "pubmed.ncbi.nlm.nih.gov",
+    "pewresearch.org", "arxiv.org", "nature.com", "science.org", "ieee.org", "acm.org", "pubmed.ncbi.nlm.nih.gov",
     "pmc.ncbi.nlm.nih.gov", "ac.uk", "gov", "gov.in", "pib.gov.in", "nic.in", "gov.uk", "gov.au", "edu", "ac.in", "europa.eu", "isas.nus.edu.sg", "worldbank.org",
     "imf.org", "oecd.org", "unesco.org", "brookings.edu", "nasscom.in",
 }
@@ -82,7 +91,8 @@ def rejected_destination(requested: str, result: dict) -> bool:
 
 def authority_rank(url: str, title: str = "") -> int:
     host = (urlsplit(url).hostname or "").rstrip(".")
-    if matches_domain(host, {"academia.edu", "researchgate.net"}):
+    if matches_domain(host, {"academia.edu", "researchgate.net", "thewrap.com", "variety.com",
+                             "mashable.com", "businessinsider.com"}):
         return 3
     if (host.endswith(".edu") and re.search(r"(?:^|\.)(?:online|onlinedegrees|bootcamp)\.", host)
             or re.match(r"^\s*\d{2,}\+?\s+.{0,70}\bstatistics\b", title or "", re.I)):
@@ -152,6 +162,9 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
     filename = re.compile(r"(?i)\.(?:pdf|xml|docx?|html?|aspx?|xlsx?)$")
     title = " ".join((title or "").split())
     title = re.sub(r"^([^:|]+?)\s*(?::\s*\1\s*)+(?=\||:|$)", r"\1 ", title, flags=re.I).strip()
+    clean = display_title(title)
+    cleaned_metadata = clean != title
+    title = clean
     noise = re.compile(
         r"(?i)[\u2022\u25cf]|\b(?:the (?:key |main )?contributions of this (?:research|study|paper)|"
         r"out-lined|sys-tematically|creative commons|cc by|terms and conditions|all rights reserved|"
@@ -161,10 +174,12 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
 
     def body_fragment(value: str) -> bool:
         # PDF text layers can retain multiple discretionary breaks in a single sentence.
-        return bool(noise.search(value) or len(re.findall(r"\b[a-z]{2,}-[a-z]{3,}\b", value)) >= 2
+        return bool(noise.search(value) or re.search(
+            r"\b(?:in|of|for|the|to|with|including|fostering|promoting|enabling|supporting|building|through|among)$",
+            value.rstrip(" .,:;"), re.I) or len(re.findall(r"\b[a-z]{2,}-[a-z]{3,}\b", value)) >= 2
                     and re.search(r"\b(?:this (?:study|paper|research)|as follows|we (?:will|propose))\b", value, re.I))
 
-    if (not body_fragment(title) and len(title) >= 12 and not generic.match(title) and not filename.search(title)
+    if (not body_fragment(title) and len(title) >= (5 if cleaned_metadata else 12) and not generic.match(title) and not filename.search(title)
             and not re.match(r"(?i)^(?:https?://|page \d+|vol(?:ume)?\.? \d+|[\w-]+\s*[:|]\s*issue \d+)", title)):
         return title
 
@@ -185,8 +200,8 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
             continue
         if body_fragment(line) or generic.match(line.lstrip("#* ")):
             continue
-        candidate = readable(re.split(r"(?<=[.!?])\s+", line.strip())[0])
-        if (len(candidate) >= 12 and not generic.match(candidate)
+        candidate = display_title(readable(re.split(r"(?<=[.!?])\s+", line.strip())[0]))
+        if (len(candidate) >= 12 and not body_fragment(candidate) and not generic.match(candidate)
                 and not filename.search(candidate) and re.match(r"[^\W\d_]", candidate)):
             return candidate
 
@@ -200,7 +215,8 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
         words = re.sub(r"[-_]+", " ", slug).strip()
         if re.fullmatch(r"(?i)bills?\s+\d+[a-z0-9]+", words):
             words = re.sub(r"(?<=\d)(?=[a-z])|(?<=[a-z])(?=\d)", " ", words.lower())
-        if len(words) >= 5 and not noise.search(slug) and not noise.search(words) and not generic.match(words) and not words.isdigit():
+        if (len(words) >= 5 and not body_fragment(slug) and not body_fragment(words)
+                and not generic.match(words) and not words.isdigit()):
             return " ".join(w.upper() if w.lower() in {"ai", "gpu", "us"} else w.capitalize()
                             for w in words.split()[:12])
     return parsed.hostname or "Verified Source"
@@ -284,6 +300,151 @@ def clear_verified_sources():
     VERIFIED_SEARCH_SOURCES.clear()
     VERIFIED_SEARCH_URLS.clear()
 
+
+# Bound concurrent connections, redirects, total time per URL and bytes per page.
+_PROBE_BYTES = 96 * 1024
+_PROBE_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; ResearchAssistant/1.0)",
+    "Accept": "text/html,application/xhtml+xml,application/pdf;q=0.9,*/*;q=0.5",
+}
+_NOT_FOUND = re.compile(r"\b(?:sorry,?\s+we (?:cannot|can't) find that page|page (?:was )?not found|"
+                        r"404\s*[:|-]?\s*not found|the requested page could not be found)\b", re.I)
+
+
+class _UnsafeAddress(ValueError):
+    """Do not send probes to internal services or link-local destinations."""
+
+
+def _public_address(address: str) -> None:
+    ip = ipaddress.ip_address(address)
+    if not ip.is_global or ip.is_multicast:
+        raise _UnsafeAddress()
+
+
+class _PublicResolver(aiohttp.ThreadedResolver):
+    async def resolve(self, host, port=0, family=socket.AF_INET):
+        addresses = await super().resolve(host, port, family)
+        for address in addresses:
+            _public_address(address["host"])
+        return addresses
+
+
+def _page_metadata(data: bytes) -> dict | None:
+    """Inspect a bounded HTML prefix. Missing-page messages must be prominent."""
+    soup = BeautifulSoup(data, "html.parser")
+    for tag in soup(["script", "style", "noscript"]):
+        tag.decompose()
+    if (any(_NOT_FOUND.search(tag.get_text(" ", strip=True)) for tag in soup.select("title,h1,h2"))
+            or _NOT_FOUND.search(soup.get_text(" ", strip=True)[:350])):
+        return None
+    tags = {}
+    for tag in soup.find_all("meta", content=True):
+        key = str(tag.get("name") or tag.get("property") or "").lower()
+        if key.startswith(("citation_", "dc.", "article:", "og:", "prism.")):
+            tags.setdefault(key, []).append(tag["content"])
+    # Fall back to the HTML title only if no structured title was supplied.
+    if soup.title and not tags.get("citation_title") and not tags.get("dc.title"):
+        value = soup.title.get_text(" ", strip=True)
+        if value and not re.search(r"(?i)just a moment|access denied|robot check|captcha|please wait|sign in", value):
+            tags["dc.title"] = value
+    return citation_metadata(tags)
+
+
+def _dns_status(error: socket.gaierror) -> str:
+    return "unreachable_transient" if error.errno == socket.EAI_AGAIN else "dead"
+
+
+async def _probe(session, url: str) -> tuple[str, dict]:
+    """Follow each redirect manually to apply the same address policy at every hop."""
+    current = url
+    method = "HEAD"
+    try:
+        for _ in range(7):
+            parsed = urlsplit(current)
+            host = parsed.hostname
+            if (parsed.scheme not in {"http", "https"} or not host or parsed.username is not None
+                    or parsed.port not in {None, 80, 443} or blocked_url(current)):
+                return "dead", {}
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                pass  # DNS results are checked by the connector's resolver.
+            else:
+                _public_address(host)
+
+            headers = {} if method == "HEAD" else {"Range": f"bytes=0-{_PROBE_BYTES - 1}"}
+            async with session.request(method, current, allow_redirects=False, headers=headers) as response:
+                status = response.status
+                if status in {404, 410}:
+                    return "dead", {}
+                if status in {401, 403, 429}:
+                    return "bot_blocked", {}
+                if status in {301, 302, 303, 307, 308} and response.headers.get("Location"):
+                    current = urljoin(current, response.headers["Location"])
+                    continue
+                if status >= 500 and status != 501:
+                    return "unreachable_transient", {}
+                if method == "HEAD":
+                    # Even a successful HTML HEAD cannot rule out a soft 404.
+                    if 200 <= status < 300 and response.content_type == "application/pdf":
+                        return "ok", {}
+                    method = "GET"
+                    continue
+                if not 200 <= status < 300:
+                    return "unreachable_transient", {}
+                if rejected_destination(url, {"url": current}):
+                    return "dead", {}
+                if response.content_type == "application/pdf":
+                    return "ok", {}
+                try:
+                    data = await response.content.readexactly(_PROBE_BYTES)
+                except asyncio.IncompleteReadError as exc:
+                    data = exc.partial
+                if data.startswith(b"%PDF-"):
+                    return "ok", {}
+                metadata = _page_metadata(data)
+                return ("ok", metadata) if metadata is not None else ("dead", {})
+    except _UnsafeAddress:
+        return "dead", {}
+    except socket.gaierror as exc:
+        return _dns_status(exc), {}
+    except aiohttp.ClientConnectorError as exc:
+        if isinstance(exc.os_error, socket.gaierror):
+            return _dns_status(exc.os_error), {}
+    except (aiohttp.ClientError, OSError, ValueError):
+        pass
+    return "unreachable_transient", {}
+
+
+async def check_candidates(candidates: list[dict]) -> list[dict]:
+    """Probe in parallel before the domain/DOI cap, preserving ranking order for refill."""
+    if not candidates:
+        return []
+    slots = asyncio.Semaphore(10)
+
+    async def inspect(item):
+        async with slots:
+            try:
+                status, tags = await asyncio.wait_for(_probe(session, item["url"]), timeout=4.5)
+            except asyncio.TimeoutError:
+                status, tags = "unreachable_transient", {}
+        if status == "dead":
+            return None
+        metadata = {**citation_metadata(item), **(item.get("citation_metadata") or {}), **tags}
+        title = clean_title(metadata.get("title") or item.get("title"), item["url"], item.get("snippet"))
+        metadata.pop("title", None)
+        item.update(link_status=status, title=title, citation_metadata=metadata)
+        if metadata.get("doi"):
+            item["publication_ids"] = set(item.get("publication_ids", ())) | {metadata["doi"].lower()}
+        return item
+
+    connector = aiohttp.TCPConnector(limit=10, limit_per_host=3, resolver=_PublicResolver())
+    async with aiohttp.ClientSession(connector=connector, headers=_PROBE_HEADERS,
+                                     cookie_jar=aiohttp.DummyCookieJar()) as session:
+        checked = await asyncio.gather(*(inspect(item) for item in candidates))
+    return [row for row in checked if row is not None]
+
+
 def search_tavily_results(query: str, *, last_resort: bool = False) -> list[dict[str, str]]:
     """Return structured results so ranking sees every URL before tool truncation."""
     api_key = os.getenv("TAVILY_API_KEY")
@@ -337,6 +498,7 @@ def search_tavily_results(query: str, *, last_resort: bool = False) -> list[dict
         meta = {"title": clean_title(title, source_url, content), "snippet": snippet,
                 "publication_ids": publication_ids(source_url, content),
                 "published_date": item.get("published_date") or item.get("publication_date")}
+        meta["citation_metadata"] = citation_metadata(item)
         VERIFIED_SEARCH_SOURCES[source_url] = meta
         search_pool()[source_url] = meta
         results.append({"url": source_url, "domain": domain, "query": query, **meta})

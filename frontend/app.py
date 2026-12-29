@@ -295,6 +295,11 @@ else:
                 tier = s.get("authority_tier", "Tier 3: Secondary")
                 label = f"**{tier}** {s['title']} ({s['url']})"
 
+                if s.get("link_status") == "bot_blocked":
+                    label += " (automated access blocked)"
+                elif s.get("link_status") == "unreachable_transient":
+                    label += " (temporarily unreachable)"
+
                 if st.checkbox(label, value=True, key=s['id']):
                     approved_ids.append(s['id'])
 
