@@ -2,6 +2,7 @@
 
 import asyncio
 import ipaddress
+import json
 import socket
 import os
 import logging
@@ -14,9 +15,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Event
 from typing import Dict
-from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit
 
-from .bibliography import citation_metadata, display_title
+from .bibliography import (
+    arxiv_identifier, arxiv_metadata, citation_metadata, crossref_metadata, display_title,
+    linked_metadata, source_doi,
+)
 from crewai.tools import tool
 import requests
 from dotenv import load_dotenv
@@ -155,7 +159,10 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
     """Prefer descriptive metadata, then evidence headings, sentences and URL slugs."""
 
     generic = re.compile(
-        r"(?i)^(?:press release(?: page)?|press information bureau|verified source|"
+        r"(?i)^(?:temporarily (?:offline|unavailable)|service temporarily unavailable|access denied|under maintenance|policy report|key (?:takeaways|points)|"
+        r"(?:\w+ )?paper template|[a-z]{2,8}\s+\d+\s*\(\d+\)|.{1,90}\([a-z]{2,9}\)\s+\d+\s*\(\d+\)|"
+        r"[a-z]{2,7}\d{2,}|(?:however|therefore|moreover|consequently|furthermore),.*|the ability of\b.*)$|"
+        r"^(?:press release(?: page)?|press information bureau|verified source|"
         r"home(?:page)?|index|about|blog|login|sign in|register|search|documentation|"
         r"tutorial|overview|welcome|new|articles?|medium|site|pressreleasepage)(?:\b|$)"
     )
@@ -174,7 +181,7 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
 
     def body_fragment(value: str) -> bool:
         # PDF text layers can retain multiple discretionary breaks in a single sentence.
-        return bool(noise.search(value) or re.search(
+        return bool(generic.match(value.strip("#* ")) or noise.search(value) or re.search(
             r"\b(?:in|of|for|the|to|with|including|fostering|promoting|enabling|supporting|building|through|among)$",
             value.rstrip(" .,:;"), re.I) or len(re.findall(r"\b[a-z]{2,}-[a-z]{3,}\b", value)) >= 2
                     and re.search(r"\b(?:this (?:study|paper|research)|as follows|we (?:will|propose))\b", value, re.I))
@@ -192,6 +199,8 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
     if citation and len(citation[1]) >= 12 and not body_fragment(citation[1]):
         return readable(citation[1])
     for line in sorted(lines, key=lambda line: not line.lstrip().startswith("#")):
+        if re.match(r"(?i)^(?:abstract|introduction|keywords|policy report|key takeaways)\s*:?\s*$", line):
+            continue
         if re.match(r"(?i)^(?:volume|vol\.|issue|page|pp\.)\s+\d", line):
             continue
         if re.match(r"(?i)^(?:doi\s*:|pmid\b|pmcid\b|corresponding author|received:|submitted:|copyright)", line):
@@ -219,7 +228,7 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
                 and not generic.match(words) and not words.isdigit()):
             return " ".join(w.upper() if w.lower() in {"ai", "gpu", "us"} else w.capitalize()
                             for w in words.split()[:12])
-    return parsed.hostname or "Verified Source"
+    return parsed.hostname or ("Verified Source" if url else "")
 
 
 def _without_recommendations(text: str) -> str:
@@ -329,25 +338,134 @@ class _PublicResolver(aiohttp.ThreadedResolver):
         return addresses
 
 
+_OUTAGE = re.compile(r"\b(?:temporarily (?:offline|unavailable)|under maintenance|"
+                     r"(?:site|website|service) is currently unavailable|scheduled maintenance in progress)\b", re.I)
+_CHALLENGE = re.compile(r"\b(?:just (?:a )?moment|enable javascript and cookies|access denied|"
+                        r"checking your browser|verify (?:you are|you're) human|captcha)\b", re.I)
+
+
+def interstitial_status(text: str) -> str | None:
+    text = " ".join(text.split())
+    if _OUTAGE.search(text):
+        return "unreachable_transient"
+    if _CHALLENGE.search(text):
+        return "bot_blocked"
+    return None
+
+
 def _page_metadata(data: bytes) -> dict | None:
     """Inspect a bounded HTML prefix. Missing-page messages must be prominent."""
     soup = BeautifulSoup(data, "html.parser")
+    structured = {}
+    for script in soup.find_all("script", type="application/ld+json"):
+        try:
+            structured = linked_metadata(json.loads(script.string or ""))
+        except (ValueError, RecursionError, TypeError, AttributeError):
+            continue
+        if structured:
+            break
     for tag in soup(["script", "style", "noscript"]):
         tag.decompose()
-    if (any(_NOT_FOUND.search(tag.get_text(" ", strip=True)) for tag in soup.select("title,h1,h2"))
-            or _NOT_FOUND.search(soup.get_text(" ", strip=True)[:350])):
+    headings = [tag.get_text(" ", strip=True) for tag in soup.select("title,h1,h2")]
+    text = " ".join(soup.get_text(" ", strip=True).split())
+    if any(_NOT_FOUND.search(line[:350]) for line in [*headings, text]):
         return None
+
+    # A notice can be the whole document or a banner. Avoid classifying research
+    # about outages or access denials by incidental words in its abstract.
+    for heading in headings:
+        status = interstitial_status(heading)
+        if status:
+            return {"_status": status}
+    if not soup.find("article") and not soup.find("meta", attrs={"name": "citation_title"}):
+        status = interstitial_status(text[:350])
+        if status:
+            return {"_status": status}
     tags = {}
     for tag in soup.find_all("meta", content=True):
         key = str(tag.get("name") or tag.get("property") or "").lower()
         if key.startswith(("citation_", "dc.", "article:", "og:", "prism.")):
             tags.setdefault(key, []).append(tag["content"])
     # Fall back to the HTML title only if no structured title was supplied.
-    if soup.title and not tags.get("citation_title") and not tags.get("dc.title"):
+    if soup.title and not structured.get("title") and not tags.get("citation_title") and not tags.get("dc.title"):
         value = soup.title.get_text(" ", strip=True)
         if value and not re.search(r"(?i)just a moment|access denied|robot check|captcha|please wait|sign in", value):
             tags["dc.title"] = value
-    return citation_metadata(tags)
+    return {**structured, **citation_metadata(tags)}
+
+
+def first_page_metadata(data: bytes) -> dict:
+    """Read one bounded PDF page in memory. A partial or encrypted file can still be live."""
+    from io import BytesIO
+    from pdfminer.high_level import extract_pages
+    from pdfminer.layout import LTTextContainer
+
+    try:
+        page = next(extract_pages(BytesIO(data), maxpages=1, caching=False))
+        lines = [line.get_text().strip() for box in page if isinstance(box, LTTextContainer)
+                 for line in box if line.get_text().strip()]
+    except Exception:
+        # Do not log parser exceptions containing document text.
+        return {}
+    return pdf_heading_metadata(lines)
+
+
+def pdf_heading_metadata(lines: list[str]) -> dict:
+    """Skip cover labels and issue headers. Stop before body text and references."""
+    tags = {}
+    for line in lines[:40]:
+        if re.match(r"(?i)^(?:abstract|introduction|references)\b", line):
+            break
+        if re.match(r"(?i)^(?:doi:|https?://doi.org/)", line):
+            tags["doi"] = line
+            continue
+        if re.match(r"(?i)^(?:issn|volume|copyright|\u00a9|arxiv:|journal of|page \d|https?://)", line):
+            continue
+        label = re.match(r"(?i)^(authors?|written by|by|published(?: online)?|institution|publisher)[: ]+\s*(.+)", line)
+        if label:
+            field = label[1].lower()
+            if field.startswith("published"):
+                tags["publication_date"] = label[2]
+            elif field in {"institution", "publisher"}:
+                tags[field] = label[2]
+            else:
+                tags.setdefault("authors", []).append(label[2])
+            continue
+        if re.search(r"(?i)\b(?:vol\.?|issue)\s*\d+|(?:19|20)\d{2}\s*$", line) and re.search(
+                r"(?i)\b(?:journal|proceedings|vol\.?|issue)\b", line):
+            continue
+        if "title" not in tags and len(line.split()) >= 2 and not line.endswith("."):
+            heading = clean_title(line, "")
+            if heading:
+                tags["title"] = heading
+    return citation_metadata({**tags, "citation_title": tags.get("title")})
+
+
+async def _lookup(session, doi: str | None, arxiv: str | None) -> dict:
+    """Query only fixed registry endpoints. Never forward search terms or excerpts."""
+    if doi:
+        url = "https://api.crossref.org/works/" + quote(doi, safe="/")
+    elif arxiv:
+        url = "https://export.arxiv.org/api/query?id_list=" + quote(arxiv)
+    else:
+        return {}
+    try:
+        async with session.request("GET", url, allow_redirects=False,
+                                   headers={"Accept": "application/json, application/atom+xml"}) as response:
+            if response.status != 200:
+                return {}
+            limit = 256 * 1024
+            try:
+                await response.content.readexactly(limit)
+                return {}
+            except asyncio.IncompleteReadError as exc:
+                data = exc.partial
+            if doi:
+                return crossref_metadata(json.loads(data), doi)
+            return arxiv_metadata(data, arxiv)
+    except (aiohttp.ClientError, OSError, ValueError, TypeError, KeyError, AttributeError,
+            IndexError, RecursionError):
+        return {}
 
 
 def _dns_status(error: socket.gaierror) -> str:
@@ -358,6 +476,7 @@ async def _probe(session, url: str) -> tuple[str, dict]:
     """Follow each redirect manually to apply the same address policy at every hop."""
     current = url
     method = "HEAD"
+    pdf = urlsplit(url).path.lower().endswith(".pdf")
     try:
         for _ in range(7):
             parsed = urlsplit(current)
@@ -372,7 +491,8 @@ async def _probe(session, url: str) -> tuple[str, dict]:
             else:
                 _public_address(host)
 
-            headers = {} if method == "HEAD" else {"Range": f"bytes=0-{_PROBE_BYTES - 1}"}
+            limit = 2 * 1024 * 1024 if pdf else _PROBE_BYTES
+            headers = {} if method == "HEAD" else {"Range": f"bytes=0-{limit - 1}"}
             async with session.request(method, current, allow_redirects=False, headers=headers) as response:
                 status = response.status
                 if status in {404, 410}:
@@ -387,23 +507,24 @@ async def _probe(session, url: str) -> tuple[str, dict]:
                 if method == "HEAD":
                     # Even a successful HTML HEAD cannot rule out a soft 404.
                     if 200 <= status < 300 and response.content_type == "application/pdf":
-                        return "ok", {}
+                        pdf = True
                     method = "GET"
                     continue
                 if not 200 <= status < 300:
                     return "unreachable_transient", {}
                 if rejected_destination(url, {"url": current}):
                     return "dead", {}
-                if response.content_type == "application/pdf":
-                    return "ok", {}
                 try:
-                    data = await response.content.readexactly(_PROBE_BYTES)
+                    data = await response.content.readexactly(limit)
                 except asyncio.IncompleteReadError as exc:
                     data = exc.partial
                 if data.startswith(b"%PDF-"):
-                    return "ok", {}
-                metadata = _page_metadata(data)
-                return ("ok", metadata) if metadata is not None else ("dead", {})
+                    return "ok", await asyncio.to_thread(first_page_metadata, data)
+                metadata = _page_metadata(data[:_PROBE_BYTES])
+                if metadata is None:
+                    return "dead", {}
+                state = metadata.pop("_status", "ok")
+                return state, metadata
     except _UnsafeAddress:
         return "dead", {}
     except socket.gaierror as exc:
@@ -416,8 +537,11 @@ async def _probe(session, url: str) -> tuple[str, dict]:
     return "unreachable_transient", {}
 
 
-async def check_candidates(candidates: list[dict]) -> list[dict]:
+async def check_candidates(candidates: list[dict], audit: dict | None = None) -> list[dict]:
     """Probe in parallel before the domain/DOI cap, preserving ranking order for refill."""
+    if audit is not None:
+        audit.update(checked=len(candidates), dropped_dead=0, backfilled=0, outage_skipped=0,
+                     bot_blocked=0, unreachable_transient=0, ok=0)
     if not candidates:
         return []
     slots = asyncio.Semaphore(10)
@@ -428,12 +552,32 @@ async def check_candidates(candidates: list[dict]) -> list[dict]:
                 status, tags = await asyncio.wait_for(_probe(session, item["url"]), timeout=4.5)
             except asyncio.TimeoutError:
                 status, tags = "unreachable_transient", {}
+        if audit is not None:
+            audit["dropped_dead" if status == "dead" else status] += 1
+        item["link_status"] = status
         if status == "dead":
             return None
         metadata = {**citation_metadata(item), **(item.get("citation_metadata") or {}), **tags}
-        title = clean_title(metadata.get("title") or item.get("title"), item["url"], item.get("snippet"))
-        metadata.pop("title", None)
-        item.update(link_status=status, title=title, citation_metadata=metadata)
+        record = {**item, **metadata}
+        doi = source_doi(record)
+        if doi:
+            metadata["doi"] = doi
+        arxiv = arxiv_identifier(record)
+        required = ("publication_date", "author", "title") if arxiv and not doi else (
+            "publication_date", "author", "journal")
+        if (doi or arxiv) and not all(metadata.get(k) for k in required):
+            async with slots:
+                try:
+                    extra = await asyncio.wait_for(_lookup(session, doi, arxiv), timeout=3)
+                except asyncio.TimeoutError:
+                    extra = {}
+            metadata.update(extra)
+        suggested = metadata.pop("title", "")
+        # Avoid replacing a good search headline with a broken PDF label or navigation text.
+        title = clean_title(suggested, "") if suggested else ""
+        if not title:
+            title = clean_title(item.get("title"), item["url"], item.get("snippet"))
+        item.update(title=title, citation_metadata=metadata)
         if metadata.get("doi"):
             item["publication_ids"] = set(item.get("publication_ids", ())) | {metadata["doi"].lower()}
         return item

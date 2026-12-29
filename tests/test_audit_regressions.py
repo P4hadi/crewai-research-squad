@@ -405,7 +405,8 @@ def test_approval_preserves_link_and_bibliography_after_restart(monkeypatch):
             await database.init_db()
             await database.init_db()
             async with AsyncSession(engine, expire_on_commit=False) as db:
-                session = database.ResearchSession(topic="Public services")
+                session = database.ResearchSession(topic="Public services",
+                    claim_verification={"diagnostics": {"liveness_summary": {"checked": 3, "backfilled": 1}}})
                 db.add(session)
                 await db.flush()
                 row = database.Source(session_id=session.id, title="Studying public health",
@@ -421,9 +422,199 @@ def test_approval_preserves_link_and_bibliography_after_restart(monkeypatch):
                 assert pending.link_status == "bot_blocked" and pending.citation_metadata["author"] == "Alex Kim"
                 selected = SourceApprove(approved_source_ids=[source_id], rejected_source_ids=[])
                 await main.approve_sources(session_id, selected, tasks, db)
+                stored = await db.get(database.ResearchSession, session_id)
+                assert stored.claim_verification["diagnostics"]["liveness_summary"]["backfilled"] == 1
                 bib = main.bibtex_entry(tasks.tasks[0].args[2][0])
                 assert "@article{kim_2017," in bib and "journal = {Public Health}" in bib
         finally:
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("html,expected", [
+    ("<title>Temporarily Offline</title>", "unreachable_transient"),
+    ("<h1>Service Temporarily Unavailable</h1>", "unreachable_transient"),
+    ("Under Maintenance", "unreachable_transient"),
+    ("Site is currently unavailable", "unreachable_transient"),
+    ("<title>Just a moment...</title>", "bot_blocked"),
+    ("Enable JavaScript and cookies", "bot_blocked"),
+    ("<h1>Access Denied</h1>", "bot_blocked"),
+    ("Checking your browser", "bot_blocked"),
+])
+def test_success_http_interstitials(monkeypatch, html, expected):
+    url = "https://example.edu/assessment"
+    mock_pages(monkeypatch, {url: {"HEAD": Page(), "GET": Page(200, html)}})
+    candidate, = asyncio.run(search.check_candidates([{"url": url, "title": "Academic assessment reform"}]))
+    assert candidate["link_status"] == expected
+    assert candidate["title"] == "Academic assessment reform"
+
+
+def test_offline_skipped_and_audit_saved(monkeypatch, tmp_path):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from backend.database_async import Base, ResearchSession, Source
+    from sqlalchemy import select
+
+    urls = ["https://" + domain + "/study" for domain in ("offline.edu", "lost.edu", "healthy.gov", "backup.edu")]
+    mock_pages(monkeypatch, {
+        urls[0]: {"HEAD": Page(), "GET": Page(200, "<title>Temporarily Offline</title>")},
+        urls[1]: {"HEAD": Page(410)},
+        urls[2]: {"HEAD": Page(), "GET": Page(200, "<title>Defence budget allocations</title>")},
+        urls[3]: {"HEAD": Page(), "GET": Page(200, "<title>National employment projections</title>")},
+    })
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main, "TOKEN_SAVER_MODE", True)
+    monkeypatch.setattr(main, "TARGET_SOURCES", 2)
+    monkeypatch.setattr(main, "_run_planner", lambda _: "[]")
+    monkeypatch.delenv("APIFY_API_TOKEN", raising=False)
+    monkeypatch.setattr(main, "VERIFIED_SEARCH_SOURCES", {})
+    monkeypatch.setattr(main, "VERIFIED_SEARCH_URLS", set())
+    rows = [dict(url=url, title=f"Evidence on {domain}", domain=domain, snippet="Study data", query="test")
+            for url in urls for domain in [url.split("/")[2]]]
+    monkeypatch.setattr(main, "search_tavily_results", lambda _: rows)
+
+    async def scenario():
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        monkeypatch.setattr(main, "AsyncSessionLocal", factory)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            async with factory() as db:
+                db.add(ResearchSession(id=32, topic="Study"))
+                await db.commit()
+            await main.run_research_phase_task(32, "Study")
+            async with factory() as db:
+                session = await db.get(ResearchSession, 32)
+                summary = session.claim_verification["diagnostics"]["liveness_summary"]
+                assert summary["checked"] == 4 and summary["dropped_dead"] == 1
+                assert summary["outage_skipped"] == 1 and summary["backfilled"] == 2
+                assert summary["ok"] == 2 and summary["bot_blocked"] == 0
+                assert set((await db.scalars(select(Source.url))).all()) == set(urls[2:])
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("label", [
+    "Temporarily Offline", "Policy Report", "Key Takeaways", "MWEN paper template",
+    "ISEDJ 22 (3)", "Information Systems Education Journal (ISEDJ) 22 (3)",
+    "Sbe20", "However, a significant portion of this budget is directed toward pension costs.",
+    "The ability of artificial intelligence to predict decisions is a complex matter.",
+])
+def test_noise_cannot_become_a_reference(label):
+    url = "https://example.edu/article/academic-integrity-and-learning.pdf"
+    assert search.clean_title(label, url, "# Evaluation of Academic Integrity") == "Evaluation of Academic Integrity"
+    assert search.clean_title(label, url) == "Academic Integrity And Learning"
+
+
+@pytest.mark.parametrize("suffix", [" | Discover Computing", " \u2013 South Asian Voices", " - News18",
+                                    " : Occupational Outlook Handbook: : U.S. Bureau of Labor Statistics"])
+def test_suffixes(suffix):
+    assert search.clean_title("Assessing graduate skills" + suffix, "https://example.edu/") == "Assessing graduate skills"
+
+
+def test_first_page_heading_precedes_filename(monkeypatch):
+    from types import SimpleNamespace
+    import pdfminer.high_level
+    import pdfminer.layout
+    from unittest.mock import Mock
+
+    lines = ["MWEN paper template", "Information Systems Education Journal (ISEDJ) 22 (3)",
+             "Data Analytics Position Description Analysis", "By Ada Smith", "Published: May 2024", "Abstract"]
+    box = Mock(spec=pdfminer.layout.LTTextContainer)
+    box.__iter__ = Mock(return_value=iter([SimpleNamespace(get_text=lambda line=l: line) for l in lines]))
+    monkeypatch.setattr(pdfminer.high_level, "extract_pages", lambda *a, **kw: iter([[box]]))
+    tags = search.first_page_metadata(b"%PDF-1.4")
+    assert tags["title"] == lines[2]
+    assert tags["author"] == "Ada Smith" and tags["publication_date"] == "May 2024"
+
+
+def test_citation_tags_and_linked_data_complement_each_other():
+    meta = search._page_metadata(b"""
+    <title>Key Takeaways</title>
+    <meta name="citation_title" content="AI and Evaluation | Discover Computing">
+    <meta name="citation_author" content="Taylor Wu">
+    <meta name="citation_publication_date" content="2025/11/21">
+    <meta name="citation_doi" content="10.1007/test-2025">
+    <meta name="citation_publisher" content="PubMed Central (PMC)">
+    <script type="application/ld+json">{"@graph":[{"@type":"ScholarlyArticle",
+      "isPartOf":{"@type":"Periodical","name":"Testing Science"},
+      "author":{"name":"Incorrect secondary author"}}]}</script>
+    """)
+    entry = main.bibtex_entry({"url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC42", **meta})
+    assert entry.startswith("@article{wu_2025,")
+    assert "author = {Taylor Wu}" in entry and "journal = {Testing Science}" in entry
+    assert "doi = {10.1007/test-2025}" in entry and "publisher =" not in entry
+    assert "Discover Computing" not in entry
+    report = search._page_metadata(b"""<script type="application/ld+json">
+        {"@type":"Report","headline":"National labour force trends","datePublished":"2021-05-12",
+         "publisher":{"name":"Survey Institute"},"author":[{"name":"Jane Chu"}]}</script>""")
+    bib = main.bibtex_entry({"url":"https://example.edu/report", **report})
+    assert bib.startswith("@techreport{chu_2021,") and "institution = {Survey Institute}" in bib
+
+
+@pytest.mark.parametrize("identifier,endpoint,payload,expected", [
+    ("https://link.springer.com/article/10.1007/test.doi", "https://api.crossref.org/works/10.1007/test.doi",
+     '{"message":{"DOI":"10.1007/test.doi","type":"journal-article","author":[{"given":"Ana","family":"Diaz"}],'
+     '"title":["Workforce Development and MBSE"],"published":{"date-parts":[[2024,6]]},'
+     '"container-title":["Systems Journal"]}}',
+     ["@article{diaz_2024,", "doi = {10.1007/test.doi}", "journal = {Systems Journal}", "author = {Ana Diaz}", "{MBSE}"]),
+    ("https://arxiv.org/pdf/2604.26655", "https://export.arxiv.org/api/query?id_list=2604.26655",
+     '<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>http://arxiv.org/abs/2604.26655v1</id>'
+     '<title>Software Engineering and Hiring</title><author><name>Kay Wu</name></author>'
+     '<published>2026-04-27T10:00:00Z</published></entry></feed>',
+     ["@misc{wu_2026,", "eprint = {2604.26655}", "author = {Kay Wu}", "Software Engineering and Hiring"]),
+])
+def test_registry_metadata_flows_to_export(monkeypatch, identifier, endpoint, payload, expected):
+    def request(self, method, url, **kwargs):
+        assert not kwargs["allow_redirects"]
+        if url == identifier:
+            return Page(403)
+        assert url == endpoint and method == "GET"
+        return Page(200, payload)
+
+    monkeypatch.setattr(search.aiohttp.ClientSession, "request", request)
+    source, = asyncio.run(search.check_candidates([{"url": identifier, "title": "MWEN paper template"}]))
+    bib = main.bibtex_entry(source)
+    assert all(token in bib for token in expected), bib
+    assert source["link_status"] == "bot_blocked"
+    if "arxiv" in identifier:
+        assert "journal =" not in bib and "doi =" not in bib
+
+
+def test_registry_failure_keeps_approved_source(monkeypatch):
+    monkeypatch.setattr(search.aiohttp.ClientSession, "request", lambda *a, **kw: Page(503))
+    item, = asyncio.run(search.check_candidates([{"url":"https://doi.org/10.1186/example",
+                                                "title":"Research on SIPRI and MoD procurement"}]))
+    entry = main.bibtex_entry(item)
+    assert "author =" not in entry and "year =" not in entry and "journal =" not in entry
+    assert "doi = {10.1186/example}" in entry
+
+
+def test_keys_and_acronyms():
+    words = ["MBSE", "ISEDJ", "O*NET", "SIPRI", "PIB", "REFLECT", "ICC", "MoD", "FY"]
+    entry = main.bibtex_entry({"title":"Data about " + " ".join(words), "url":"https://example.org"})
+    assert all("{" + word + "}" in entry for word in words)
+    assert not entry.startswith("@misc{data,")
+
+
+def test_registry_timeout_does_not_discard_snapshot(monkeypatch):
+    async def timeout(*args):
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(search, "_lookup", timeout)
+    mock_pages(monkeypatch, {"https://doi.org/10.1057/example": {"HEAD": Page(403)}})
+    entry, = asyncio.run(search.check_candidates([{"url": "https://doi.org/10.1057/example",
+                                                 "title": "Technology policy and planning", "year": 2021}]))
+    assert entry["link_status"] == "bot_blocked"
+    assert entry["citation_metadata"]["publication_date"] == "2021"
+    assert entry["citation_metadata"]["doi"] == "10.1057/example"
+    assert "author" not in entry["citation_metadata"]
+
+
+def test_misleading_navigation_does_not_replace_actual_title():
+    meta = search._page_metadata(b"""<title>AI in a changing world</title>
+        <article><p>More than half of respondents said access denied errors interrupt training.</p></article>""")
+    assert meta["title"] == "AI in a changing world"

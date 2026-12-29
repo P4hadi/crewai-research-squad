@@ -16,7 +16,7 @@ _NUMBER = re.compile(
     r"GPU[ -]?hours?\b|GPUs?\b|chips?\b|parameters?\b|rupees?\b|USD\b|INR\b))?", re.I)
 _OPERATORS = {
     "no less than": ">=", "not less than": ">=", "no more than": "<=", "not greater than": "<=",
-    "over": ">", "exceeding": ">", "less than": "<", "below": "<", "up to": "<=", "at most": "<=",
+    "over": ">", "exceeded": ">", "exceeds": ">", "exceeding": ">", "less than": "<", "below": "<", "up to": "<=", "at most": "<=",
     "greater than": ">", "more than": ">", "above": ">", "at least": ">=",
     "\u2264": "<=", "\u2265": ">=",
 }
@@ -50,10 +50,19 @@ def _measures(text):
     cleaned = _ISO.sub(lambda m: m["year"] + " " * (len(m[0]) - 4), cleaned)
     day_positions = {m.start(part) for m in _DAY.finditer(cleaned)
                      for part in ("before", "after") if m[part]}
+    # Budget PDFs often specify the multiplier once in the table heading.
+    table_header = re.search(r"(?i)\(\s*(?:amounts?\s+)?in\s*(?:\u20b9|\x60|rs\.?|inr|rupees?)?\s*"
+                             r"(lakh crores?|crores?|lakhs?)\s*\)", cleaned)
     for match in _NUMBER.finditer(cleaned):
         if match.start() in day_positions:
             continue
         currency, digits, scale, unit = (s.lower() if s else "" for s in match.groups())
+        if (table_header and match.start() >= table_header.end() and not scale and not unit
+                and not re.fullmatch(r"(?:19|20)\d{2}", digits)
+                and (currency or "." in digits or "," in digits or len(digits) > 3)):
+            scale = table_header[1].lower()
+            currency = currency or "inr"
+        scale = scale.removesuffix("s")
         if re.fullmatch(r"\d{1,2}\.\d{2},\d{3}", digits):
             # Keep the entire malformed amount for the reviewer.
             yield Measure(match[0].strip(), Decimal(digits.replace(",", "").replace(".", "")), 1, "malformed", text, match.start())

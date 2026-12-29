@@ -1,4 +1,4 @@
-"""Offline citation metadata from approved records, publisher tags and identifiers."""
+"""Citation metadata from approved records, publisher tags and identifiers."""
 
 from datetime import date
 import re
@@ -6,11 +6,13 @@ import unicodedata
 from urllib.parse import unquote, urlsplit
 
 
-_ACRONYMS = re.compile(r"\b(?:AI|LLMs?|GDP|EU|US|UK|SAEM|MCP|NIST|COVID-19|TikTok|NHS|USA|ML|GPU)\b")
+_ACRONYMS = re.compile(r"\b(?:MBSE|ISEDJ|O\*NET|SIPRI|PIB|REFLECT|ICC|MoD|FY|AI|LLMs?|GDP|EU|US|UK|SAEM|MCP|NIST|COVID-19|TikTok|NHS|USA|ML|GPU)\b")
 
 
 def _case_word(match):
     word = match[0]
+    if word == "MOD":
+        return "MoD"
     if word == "TIKTOK":
         return "TikTok"
     if word == "LLMS":
@@ -25,11 +27,14 @@ def display_title(title: str) -> str:
                    r"\|\s*(?:reuters institute(?: for the study of journalism)?|"
                    r"humanities and social sciences communications|sciencedirect|luminate|"
                    r"springer nature link|springerlink|nature|figshare))\s*$", "", title).strip()
+    # Preserve the short agency credit in the existing PIB release format.
+    title = re.split(r"(?i)\s*\|(?!\s*PIB\s*$)|\s+[\u2013\u2014]\s+|\s+:\s*[^:]*:\s*:"
+                     r"|\s+-\s+(?:news\d+|[^|]+ (?:news|press|journal|university))\s*$", title, 1)[0].strip()
     title = re.sub(r"\s+\d\s+[-\u2013\u2014]\s+[A-Z][a-z]+ [A-Z][a-z]+$", "", title)
     if pdf_badge or title.isupper():
         title = re.sub(r"\s+\d{1,3}$", "", title).strip()
     if title.isupper():
-        title = re.sub(r"[\w]+(?:-19)?", _case_word, title)
+        title = re.sub(r"O\*NET|[\w]+(?:-19)?", _case_word, title)
     return title
 
 
@@ -52,6 +57,10 @@ def source_doi(source: dict) -> str | None:
 def arxiv_identifier(source: dict) -> str | None:
     url = urlsplit(source.get("url") or "")
     pattern = r"(\d{2}(?:0[1-9]|1[0-2])\.\d{4,5})(?:v\d+)?"
+    explicit = source.get("arxiv_id") or source.get("eprint")
+    match = re.fullmatch(pattern, str(explicit or ""))
+    if match:
+        return match[1]
     if url.hostname in {"arxiv.org", "www.arxiv.org"}:
         match = re.fullmatch(r"/(?:abs|pdf|html)/" + pattern + r"(?:\.pdf)?/?", url.path)
     else:
@@ -111,13 +120,14 @@ def citation_metadata(record: dict) -> dict:
         "journal": ("citation_journal_title", "journal", "journal_title", "prism.publicationname"),
         "venue": ("venue", "citation_conference_title"),
         "publisher": ("citation_publisher", "publisher", "dc.publisher", "og:site_name"),
-        "institution": ("citation_dissertation_institution", "citation_technical_report_institution",
+        "institution": ("citation_institution", "citation_dissertation_institution", "citation_technical_report_institution",
                         "institution", "school"),
-        "doi": ("citation_doi", "doi"),
-        "publication_date": ("citation_publication_date", "citation_date", "datePublished",
+        "doi": ("citation_doi", "doi", "prism.doi", "dc.identifier"),
+        "arxiv_id": ("citation_arxiv_id", "arxiv_id"),
+        "publication_date": ("citation_publication_date", "citation_online_date", "citation_date", "datePublished",
                              "publication_date", "published_date", "year", "dc.date.issued", "article:published_time", "dc.date"),
         "type": ("citation_dissertation_type", "thesis_type", "entry_type", "type", "dc.type"),
-        "title": ("citation_title", "dc.title"),
+        "title": ("citation_title", "dc.title", "og:title"),
     }.items():
         for alias in aliases:
             raw = record.get(alias)
@@ -129,12 +139,20 @@ def citation_metadata(record: dict) -> dict:
                 entries = entries[0].split(";")
             for part in entries:
                 if isinstance(part, dict):
-                    part = part.get("name") or " ".join(filter(None, (part.get("given"), part.get("family"))))
+                    part = part.get("name") or " ".join(
+                        value for value in (part.get("given") or part.get("givenName"),
+                                            part.get("family") or part.get("familyName"))
+                        if isinstance(value, str)
+                    )
                 if isinstance(part, (str, int)) and str(part).strip():
                     names.append(" ".join(str(part).split()))
             if names:
                 values[key] = " and ".join(dict.fromkeys(names)) if key == "author" else names[0]
                 break
+    if "arxiv_id" in values:
+        identifier = arxiv_identifier({"arxiv_id": values.pop("arxiv_id")})
+        if identifier:
+            values["arxiv_id"] = identifier
     if "doi" in values:
         normalized = source_doi({"doi": values.pop("doi")})
         if normalized:
@@ -143,7 +161,80 @@ def citation_metadata(record: dict) -> dict:
         values.setdefault("type", "inproceedings")
     if record.get("citation_technical_report_institution"):
         values.setdefault("type", "report")
+    if re.search(r"(?i)\b(?:pubmed central|pmc|ncbi|national center for biotechnology information)\b",
+                 values.get("publisher", "")):
+        values.pop("publisher")
     return values
+
+
+def linked_metadata(document) -> dict:
+    """Read a single publication node, ignoring navigation and related articles."""
+    nodes = document if isinstance(document, list) else [document]
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        if isinstance(node.get("@graph"), list):
+            article = linked_metadata(node["@graph"])
+            if article:
+                return article
+        kind = node.get("@type")
+        if isinstance(kind, list):
+            kind = next((value for value in kind if value in ("ScholarlyArticle", "Report", "Article")), None)
+        if kind not in ("Article", "ScholarlyArticle", "NewsArticle", "Report", "TechArticle"):
+            continue
+        container = node.get("isPartOf") or {}
+        journal = container.get("name") if isinstance(container, dict) else None
+        identifier = node.get("identifier")
+        if isinstance(identifier, dict):
+            identifier = identifier.get("value")
+        return citation_metadata({
+            "citation_title": node.get("headline") or node.get("name"),
+            "citation_author": node.get("author"),
+            "citation_journal_title": journal if kind == "ScholarlyArticle" or (
+                isinstance(container, dict) and container.get("@type") == "Periodical") else None,
+            "citation_publication_date": node.get("datePublished"),
+            "citation_doi": node.get("doi") or identifier or node.get("sameAs"),
+            "citation_publisher": node.get("publisher"),
+            "institution": (node.get("sourceOrganization") or node.get("publisher")) if kind == "Report" else None,
+            "type": {"ScholarlyArticle": "article", "Report": "report"}.get(kind),
+        })
+    return {}
+
+
+def crossref_metadata(data: dict, doi: str) -> dict:
+    record = data.get("message")
+    if not isinstance(record, dict) or str(record.get("DOI", doi)).lower() != doi.lower():
+        return {}
+    date_info = record.get("published") or record.get("published-print") or record.get("published-online") or {}
+    parts = date_info.get("date-parts") or [[]]
+    year = parts[0][0] if parts[0] else None
+    return citation_metadata({
+        "citation_title": record.get("title"), "author": record.get("author"),
+        "year": year if isinstance(year, int) and 1900 <= year <= 2099 else None, "type": record.get("type"),
+        "journal": record.get("container-title") if record.get("type") == "journal-article" else None,
+        "institution": record.get("institution"), "publisher": record.get("publisher"),
+        "doi": doi,
+    })
+
+
+def arxiv_metadata(data: bytes, identifier: str) -> dict:
+    from xml.etree import ElementTree as ET
+
+    try:
+        feed = ET.fromstring(data)
+    except ET.ParseError:
+        return {}
+    for entry in feed.iterfind(".//{*}entry"):
+        url = entry.findtext("{*}id", "").strip()
+        if arxiv_identifier({"url": url}) != identifier:
+            continue
+        return citation_metadata({
+            "citation_title": entry.findtext("{*}title"),
+            "published_date": entry.findtext("{*}published"),
+            "authors": [name.text for name in entry.findall("{*}author/{*}name")],
+            "doi": entry.findtext("{*}doi"),
+        })
+    return {}
 
 
 def _entry_type(source: dict) -> str:
@@ -155,13 +246,13 @@ def _entry_type(source: dict) -> str:
         return "phdthesis"
     if re.search(r"(?i)\b(?:master(?:'s|s)? (?:degree |research )?thesis|mastersthesis|master of (?:arts|science))\b", label):
         return "mastersthesis"
-    if (re.search(r"(?i)\b(?:working paper|technical report|government report|techreport)\b", label)
-            or kind == "report" or (re.search(r"\.gov(?:\.[a-z]+)?$", host) and re.search(r"\breport\b", source["title"], re.I))):
+    if (re.search(r"(?i)\b(?:policy report|working paper|technical report|government report|techreport)\b", label)
+            or kind in {"report", "technical-report", "techreport"}
+            or (re.search(r"\.gov(?:\.[a-z]+)?$", host) and re.search(r"\breport\b", source["title"], re.I))):
         return "techreport"
-    if kind in {"conference paper", "conference-paper", "inproceedings"} or source.get("citation_conference_title"):
+    if (kind in {"conference paper", "conference-paper", "proceedings-article", "inproceedings"}
+            or source.get("citation_conference_title")):
         return "inproceedings"
-    if arxiv_identifier(source):
-        return "misc"
     if (source.get("journal") or kind in {"article", "journal-article", "journalarticle"}
             or host in {"pmc.ncbi.nlm.nih.gov", "pubmed.ncbi.nlm.nih.gov", "ieeexplore.ieee.org"}
             or (host in {"nature.com", "www.nature.com", "link.springer.com", "www.sciencedirect.com",
@@ -179,10 +270,13 @@ def _tex(text: str) -> str:
 def _key(author: str, title: str, year: str | None) -> str:
     first = author.split(" and ")[0].split(",", 1)[0].split()
     words = ([first[-1]] if first else []) + title.split()
+    stop = {"the", "an", "a", "pdf", "item", "of", "in", "on", "how", "key", "however",
+            "therefore", "data", "assess", "temporarily", "template", "paper", "report"}
     for word in words:
         word = unicodedata.normalize("NFKD", word).encode("ascii", "ignore").decode()
         token = re.sub("[^a-z0-9]", "", word.lower())
-        if token and token[0].isalpha() and token not in {"the", "an", "a", "pdf", "item", "of", "in", "on", "how"}:
+        if (token and token[0].isalpha() and token not in stop
+                and not re.fullmatch(r"[a-z]{2,7}\d{2,}", token)):
             return token + ("_" + year if year else "")
     return "source" + ("_" + year if year else "")
 
