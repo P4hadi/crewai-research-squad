@@ -153,10 +153,18 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
     title = " ".join((title or "").split())
     title = re.sub(r"^([^:|]+?)\s*(?::\s*\1\s*)+(?=\||:|$)", r"\1 ", title, flags=re.I).strip()
     noise = re.compile(
-        r"(?i)\b(?:creative commons|cc by|terms and conditions|all rights reserved|ISSN|original research|press release|special issue|volume\s+\w+\s*\||"
+        r"(?i)[\u2022\u25cf]|\b(?:the (?:key |main )?contributions of this (?:research|study|paper)|"
+        r"out-lined|sys-tematically|creative commons|cc by|terms and conditions|all rights reserved|"
+        r"ISSN|original research|press release|special issue|volume\s+\w+\s*\||"
         r"adv bioeng biomed sci res|review of international studies)\b|(?:\.{3,}|\u2026)(?:\s*[:|\-].*)?$"
     )
-    if (not noise.search(title) and len(title) >= 12 and not generic.match(title) and not filename.search(title)
+
+    def body_fragment(value: str) -> bool:
+        # PDF text layers can retain multiple discretionary breaks in a single sentence.
+        return bool(noise.search(value) or len(re.findall(r"\b[a-z]{2,}-[a-z]{3,}\b", value)) >= 2
+                    and re.search(r"\b(?:this (?:study|paper|research)|as follows|we (?:will|propose))\b", value, re.I))
+
+    if (not body_fragment(title) and len(title) >= 12 and not generic.match(title) and not filename.search(title)
             and not re.match(r"(?i)^(?:https?://|page \d+|vol(?:ume)?\.? \d+|[\w-]+\s*[:|]\s*issue \d+)", title)):
         return title
 
@@ -166,7 +174,7 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
 
     lines = clean_snippet(snippet).splitlines()
     citation = re.search(r"(?i)\bcitation:\s*.{2,100}?\((?:19|20)\d{2}\)\.\s+(.+?)\.\s", " ".join((snippet or "").splitlines()[:5]))
-    if citation and len(citation[1]) >= 12 and not noise.search(citation[1]):
+    if citation and len(citation[1]) >= 12 and not body_fragment(citation[1]):
         return readable(citation[1])
     for line in sorted(lines, key=lambda line: not line.lstrip().startswith("#")):
         if re.match(r"(?i)^(?:volume|vol\.|issue|page|pp\.)\s+\d", line):
@@ -175,7 +183,7 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
             continue
         if filename.search(line.strip()) or line.strip().startswith(("http://", "https://")):
             continue
-        if noise.search(line) or generic.match(line.lstrip("#* ")):
+        if body_fragment(line) or generic.match(line.lstrip("#* ")):
             continue
         candidate = readable(re.split(r"(?<=[.!?])\s+", line.strip())[0])
         if (len(candidate) >= 12 and not generic.match(candidate)
@@ -192,7 +200,7 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
         words = re.sub(r"[-_]+", " ", slug).strip()
         if re.fullmatch(r"(?i)bills?\s+\d+[a-z0-9]+", words):
             words = re.sub(r"(?<=\d)(?=[a-z])|(?<=[a-z])(?=\d)", " ", words.lower())
-        if len(words) >= 5 and not noise.search(words) and not generic.match(words) and not words.isdigit():
+        if len(words) >= 5 and not noise.search(slug) and not noise.search(words) and not generic.match(words) and not words.isdigit():
             return " ".join(w.upper() if w.lower() in {"ai", "gpu", "us"} else w.capitalize()
                             for w in words.split()[:12])
     return parsed.hostname or "Verified Source"
