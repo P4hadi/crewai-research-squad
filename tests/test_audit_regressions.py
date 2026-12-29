@@ -618,3 +618,63 @@ def test_misleading_navigation_does_not_replace_actual_title():
     meta = search._page_metadata(b"""<title>AI in a changing world</title>
         <article><p>More than half of respondents said access denied errors interrupt training.</p></article>""")
     assert meta["title"] == "AI in a changing world"
+
+
+@pytest.mark.parametrize("url", [
+    "https://ar5iv.labs.arxiv.org/html/2412.02166",
+    "https://export.arxiv.org/abs/2412.02166v2",
+])
+def test_mirror_arxiv_lookup_and_title(monkeypatch, url):
+    async def probe(session, requested):
+        return "ok", {"title": "[2412.02166] Student Learning With AI"}
+
+    async def lookup(session, doi, identifier):
+        assert identifier == "2412.02166" and doi is None
+        return {"author": "Mira Park", "publication_date": "2024-12-03",
+                "title": "Student Learning With AI"}
+
+    monkeypatch.setattr(search, "_probe", probe)
+    monkeypatch.setattr(search, "_lookup", lookup)
+    row, = asyncio.run(search.check_candidates([{"url": url}]))
+    bib = main.bibtex_entry(row)
+    assert "author = {Mira Park}" in bib and "year = {2024}" in bib
+    assert "eprint = {2412.02166}" in bib and row["title"] == "Student Learning With AI"
+    assert search.clean_title("[2412.02166] Student Learning With AI", url) == row["title"]
+
+
+def test_heading_wrapping_masthead_and_agency_years():
+    masthead = "Journal of Education in Science, Environment and Health Volume 12, Issue 2, 2026 "
+    title = "Conditional Effects on Student Learning"
+    assert search.clean_title(masthead + title, "") == title
+    assert search.pdf_heading_metadata([masthead + title, "Abstract"])["title"] == title
+    lines = ["How Remote Work Is", "Reshaping the Economy", "Taylor Green", "Abstract"]
+    assert search.pdf_heading_metadata(lines)["title"] == "How Remote Work Is Reshaping the Economy"
+    assert search.pdf_heading_metadata(lines, [16, 16, 11, 10])["title"] == "How Remote Work Is Reshaping the Economy"
+    assert not search.clean_title(lines[0], "")
+    assert main.publication_year({"url": "https://agency.gov/files/ERP-2025.pdf"}) == "2025"
+    assert main.publication_year({"url": "https://agency.gov/notices/2024/work"}) == "2024"
+
+
+def test_institutional_backfill_before_secondary(monkeypatch):
+    def item(url, title):
+        return {"url": url, "title": title, "snippet": "Observed outcomes."}
+
+    async def online(session, url):
+        return "ok", {}
+
+    weak = [item("https://research.mental-momentum.ai/work", "Generated workplace findings"),
+            item("https://example.com/zh-CN/remote-work-statistics-complete-guide", "Remote work roundup")]
+    primary = [item(f"https://{name}.edu/work", f"{name} policy") for name in
+               ("Agriculture", "Labor", "Software", "Banking", "Physics")]
+    assert all(search.authority_rank(row["url"]) > 3 for row in weak)
+    assert not curate(weak, 10)
+    search_call = Mock(return_value=primary + weak)
+    monkeypatch.setattr(search, "_probe", online)
+    monkeypatch.setattr(main, "search_tavily_results", search_call)
+    audit = {}
+    rows = asyncio.run(main._check_with_backfill("work", weak + primary[:2], audit))
+    assert len(curate(rows, 10)) == 5
+    assert audit["checked"] == 7
+    asyncio.run(main._check_with_backfill("work", primary, {}))
+    search_call.assert_called_once()
+    assert "site:" in search_call.call_args.args[0]

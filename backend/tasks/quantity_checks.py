@@ -132,6 +132,10 @@ def _compare(q, candidates):
     same = [(i, v) for i, v in candidates if v.total == q.total and
             (v.unit == q.unit or not q.unit or not v.unit)]
     if same:
+        if q.unit == "%" and re.search(r"\d\.0+\s*(?:%|per\s*cent)", q.raw, re.I):
+            percentages = [(i, v) for i, v in same if v.unit == "%" and v.scale == q.scale]
+            if percentages and all(not re.search(r"\d\.\d", v.raw) for _, v in percentages):
+                return "precision", percentages[0], "Added decimal precision absent in cited percentage"
         if not q.comparator and all(v.comparator for _, v in same):
             return "dropped_bound", same[0], "Exact value replaces a cited bound"
         if all(_incompatible(q, v) for _, v in same):
@@ -244,6 +248,29 @@ def undated_population_stat(text: str) -> bool:
     )
 
 
+_NUMBER_WORD = (r"(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|"
+                r"fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|"
+                r"sixty|seventy|eighty|ninety|hundred|thousand)")
+_WRITTEN_STAT = re.compile(
+    rf"\b{_NUMBER_WORD}(?:[ -]+{_NUMBER_WORD})*(?:\s+(?:per\s*cent|percentage points?)"
+    rf"|\s+point\s+{_NUMBER_WORD}(?:[ -]+{_NUMBER_WORD})*)\b", re.I)
+_OBSERVATIONAL = re.compile(
+    r"\b(?:survey(?:s|ed|ing)?|viewpoints?|opinions?|perspectives?|conceptual|"
+    r"cross[ -]sectional|observational|associations?|correlat\w*)\b", re.I)
+_EXPERIMENT = re.compile(r"\b(?:RCTs?|randomi[sz]ed (?:controlled )?(?:trial|experiment|study)s?|"
+                         r"causal identification)\b", re.I)
+_PROOF = re.compile(r"\b(?:prov(?:e[sd]?|ing)|guarantees?|directly causes?|"
+                    r"establish(?:es|ed)? causal(?:ity| effects?)|eliminates?)\b", re.I)
+
+
+def _overclaim(sentence):
+    for verb in _PROOF.finditer(sentence):
+        if not re.search(r"(?i)\b(?:not|never|cannot|can't|doesn't|unable to|fails? to|insufficient to)"
+                         r"(?:\s+\w+){0,2}\s*$", sentence[:verb.start()]):
+            return True
+    return False
+
+
 def quantity_flags(body: str, evidence: dict) -> list[dict]:
     """Flag possible discrepancies. No provider, filesystem or model dependencies."""
     passages = {i: [part for part in _END.split(row["excerpt"]) if part.strip()]
@@ -274,6 +301,16 @@ def quantity_flags(body: str, evidence: dict) -> list[dict]:
                     flags.append(dict(sentence=sentence.strip(), cited_source=source,
                                       evidence_excerpt=excerpt, issue=issue, check_type=kind))
                     seen.add((kind, source, issue))
+
+            if not table and _WRITTEN_STAT.search(sentence):
+                flag("written_statistic", ids[0], evidence[ids[0]]["excerpt"],
+                     "Write percentages and decimals as exact source numerals.")
+            if _overclaim(sentence):
+                for i in ids:
+                    excerpt = evidence[i]["excerpt"]
+                    if _OBSERVATIONAL.search(excerpt) and not _EXPERIMENT.search(excerpt):
+                        flag("causal_overclaim", i, excerpt,
+                             "Observational or conceptual evidence alone cannot establish causality.")
 
             measures = list(_measures(sentence))
             forecasts = []

@@ -21,6 +21,9 @@ def _case_word(match):
 
 
 def display_title(title: str) -> str:
+    title = re.sub(r"^\s*\[(?:arxiv:\s*)?\d{4}\.\d{4,5}(?:v\d+)?\]\s*", "", title, flags=re.I)
+    title = re.sub(r"^Journal of .{3,150}?\s+Volume\s+\d+,?\s+Issue\s+\d+,?\s+(?:19|20)\d{2}\s*[:,-]?\s*",
+                   "", title, flags=re.I)
     pdf_badge = bool(re.match(r"(?i)^\s*\[pdf\]", title))
     title = re.sub(r"(?i)^\s*(?:\[pdf\]\s*|item\s+[-\u2013\u2014]\s+)", "", title)
     title = re.sub(r"(?i)\s*(?:[-\u2013\u2014]\s+(?:[^|]+?[-\u2013\u2014]\s+)?figshare|"
@@ -61,7 +64,7 @@ def arxiv_identifier(source: dict) -> str | None:
     match = re.fullmatch(pattern, str(explicit or ""))
     if match:
         return match[1]
-    if url.hostname in {"arxiv.org", "www.arxiv.org"}:
+    if url.hostname in {"arxiv.org", "www.arxiv.org", "ar5iv.labs.arxiv.org", "export.arxiv.org"}:
         match = re.fullmatch(r"/(?:abs|pdf|html)/" + pattern + r"(?:\.pdf)?/?", url.path)
     else:
         match = re.search(r"\barXiv:\s*" + pattern + r"\b", source.get("snippet") or "", re.I)
@@ -102,6 +105,8 @@ def publication_year(source: dict) -> str | None:
     if not match:
         # Conference IDs in filenames, excluding ordinary study-period slugs.
         match = re.search(r"(?:^|[_-])[A-Z]{3,12}_" + year + r"(?=[_.-]|$)", path.rsplit("/", 1)[-1])
+    if not match:
+        match = re.search(r"(?i)(?:^|[/_-])(?:ERP-|notices/)" + year + r"(?=[._/-]|$)", path)
     # Only a proper dated article path, never a bare upload folder for a PDF.
     if not match and not path.lower().endswith(".pdf"):
         match = re.search(r"/" + year + r"[-/](?:0?[1-9]|1[0-2])(?:[-/]|$)", path)

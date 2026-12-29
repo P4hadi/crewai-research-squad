@@ -56,12 +56,30 @@ _PERIOD = re.compile(
 _VALUE = r"[+\-\u2212]?(?:\d+(?:\.\d+)?|\.\d+)"
 
 
+_SAMPLE_ONLY = re.compile(
+    r"(?i)\b(?:n\s*[:=]\s*\d[\d,]*|sample size(?: of)?\s*[:=]?\s*\d[\d,]*|"
+    r"\d[\d,]*\s+(?:individuals?|participants?|respondents?|patients?|cases?|case[ -]?(?:notes?|reports?|files?)|"
+    r"students?|teachers?|workers?|subjects?|samples?|charts?|datasets?|adults?|households?|"
+    r"employees?|people|persons?|learners?|interviews?|"
+    r"records?|surveys?|observations?|responses?|volunteers?))\b")
+_RESPONSE_ONLY = re.compile(
+    r"(?i)\b(?:(?:survey\s+)?response[ -]rate(?:\s+(?:was|of|at)|\s*[:=])?\s*\d+(?:\.\d+)?\s*%|"
+    r"\d+(?:\.\d+)?\s*%\s*(?:(?:survey\s+)?response(?: rate)?|responded|returned the survey|survey participation))")
+
+
 def outcome_issue(cell: str) -> str | None:
     cell = NUMERIC_CITATION.sub("", cell).strip()
     remaining, periods = _PERIOD.subn(" ", cell)
     if periods and re.fullmatch(r"(?:[\W_]|between|from|to|and|through|in|ended|ending|FY)*", remaining, re.I):
         return "contains only a date/period"
-    cell = remaining
+    # Remove study-design numbers before testing for a substantive result.
+    cell, responses = _RESPONSE_ONLY.subn(" ", remaining)
+    cell, samples = _SAMPLE_ONLY.subn(" ", cell)
+    if responses or samples:
+        cell = re.sub(r"(?i)\b\d[\d,]*\s+(?:sites?|groups?|schools?|countries|institutions?|centers?)\b", "", cell)
+        if not re.search(
+                r"(?i)\d|\b(?:higher|lower|improved|decreased|increased|reduced|unchanged|no difference|outperformed)\b", cell):
+            return "reports only sample size or survey participation"
     if re.search(rf"\b(?:rate|index|score|ratio|coefficient|sensitivity|specificity|auc|accuracy)"
                  rf"\s*(?:of\s+|[:=]\s*)?{_VALUE}\b|\bfrom\s+{_VALUE}\s+to\s+{_VALUE}\b", cell, re.I):
         return None
@@ -133,7 +151,7 @@ def report_guardrail(output, source_count: int | None = None) -> tuple[bool, Any
                 issues.append("Cite the Source cell of each comparison row.")
             if rows:
                 for col, label in enumerate(rows[0]):
-                    if re.search(r"(?i)\b(?:metrics?|outcomes?|results?)\b", label):
+                    if re.search(r"(?i)\b(?:metrics?|outcomes?|results?|endpoints?|findings?)\b", label):
                         for index, row in enumerate(rows[2:], start=1):
                             value = row[col].strip() if col < len(row) else ""
                             defect = outcome_issue(value)

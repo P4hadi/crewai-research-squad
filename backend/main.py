@@ -261,6 +261,33 @@ def _curation_summary(audit: dict, ranked: list[dict], selected: set[str]) -> di
     }
 
 
+async def _check_with_backfill(topic: str, ranked: list[dict], audit: dict | None) -> list[dict]:
+    """Make one extra search only if verified, distinct institutional evidence is scarce."""
+    checked = await check_candidates(ranked, audit)
+    primary = [row for row in checked if row.get("link_status") == "ok"
+               and authority_rank(row["url"], row.get("title")) <= 2]
+    if len(curate(primary, 5)) >= 5:
+        return checked
+
+    query = f"{topic[:280]} primary study empirical results (site:edu OR site:gov OR site:ac.uk OR site:nature.com)"
+    results = await asyncio.to_thread(search_tavily_results, query)
+    seen = {row["url"] for row in ranked}
+    extra = []
+    for row in results:
+        url = row["url"]
+        if url not in seen and authority_rank(url, row.get("title")) <= 2:
+            extra.append(row)
+            seen.add(url)
+    if extra:
+        counts = {}
+        checked.extend(await check_candidates(extra, counts))
+        ranked.extend(extra)
+        if audit is not None:
+            for key, value in counts.items():
+                audit[key] = audit.get(key, 0) + value
+    return checked
+
+
 async def run_research_phase_task(session_id: int, topic: str):
     audit = {}
     async with AsyncSessionLocal() as db:
@@ -279,7 +306,7 @@ async def run_research_phase_task(session_id: int, topic: str):
                     pool = search_pool()
                     pool_rows = [dict(meta, url=url) if isinstance(meta, dict) else {"title": meta, "url": url}
                                  for url, meta in pool.items()]
-                    checked = await check_candidates(pool_rows, audit)
+                    checked = await _check_with_backfill(topic, pool_rows, audit)
                     pool.clear()
                     pool.update((row["url"], row) for row in checked)
                     sources = parse_dossier_to_sources(session_id, str(result), excluded_urls=EXCLUDED_SEARCH_URLS)
@@ -339,9 +366,6 @@ async def _run_research_phase_token_saver(topic: str, audit: dict | None = None)
             seen_urls.add(candidate["url"])
             candidates.append(candidate)
 
-    # A single fallback search is allowed only when all five searches came up empty.
-    if not candidates:
-        candidates = await asyncio.to_thread(search_tavily_results, topic, last_resort=True)
     preferred = [c for c in candidates if not matches_domain(c["domain"], LAST_RESORT_DOMAINS)]
     if preferred:
         candidates = preferred
@@ -362,7 +386,7 @@ async def _run_research_phase_token_saver(topic: str, audit: dict | None = None)
 
     candidates.sort(key=score_candidate, reverse=True)
     ranked = candidates
-    candidates = await check_candidates(ranked, audit)
+    candidates = await _check_with_backfill(topic, ranked, audit)
     # Collapse mirrors before spending crawl slots or applying the publisher cap.
     top_sources = curate(candidates, TARGET_SOURCES)
 
@@ -595,7 +619,8 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
 
                 tier_counts = {f"tier_{rank}": 0 for rank in (1, 2, 3)}
                 for source in citable_sources:
-                    tier_counts[f"tier_{authority_rank(source['url'], source.get('title'))}"] += 1
+                    tier = f"tier_{authority_rank(source['url'], source.get('title'))}"
+                    tier_counts[tier] = tier_counts.get(tier, 0) + 1
                 verification.setdefault("diagnostics", {}).update(
                     git_commit=BUILD_COMMIT, review_status=review_metadata(verification)["review_status"],
                     source_tier_counts=tier_counts,
