@@ -80,10 +80,12 @@ def test_writer_503_completes_report_on_fallback(providers, monkeypatch, tmp_pat
                                    RuntimeError("UNAVAILABLE"), RuntimeError("timed out")])
 @pytest.mark.parametrize("prompt", [verifier.REVIEW_PROMPT, verifier.REPAIR_PROMPT])
 def test_verification_calls_switch_immediately(providers, monkeypatch, error, prompt):
-    complete = Mock(side_effect=[error, "ok"])
+    reply = '{"score":9,"material_errors":[]}' if prompt == verifier.REVIEW_PROMPT else "ok"
+    complete = Mock(side_effect=[error, reply])
     monkeypatch.setattr(verifier, "_complete", complete)
     primary = GROQ if prompt == verifier.REVIEW_PROMPT else PRIMARY
-    assert verifier._ask(primary, prompt, {"fixture": 1}) == "ok"
+    result = verifier._ask(primary, prompt, {"report": "Draft", "sources": {}})
+    assert result == (verifier.Review(score=9, material_errors=[]) if prompt == verifier.REVIEW_PROMPT else "ok")
     assert [call.args[0] for call in complete.call_args_list] == [primary, LITE]
     providers.assert_not_called()
 

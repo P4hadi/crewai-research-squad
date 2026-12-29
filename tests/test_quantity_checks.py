@@ -82,7 +82,9 @@ def test_bad_request_metadata_and_redaction(monkeypatch, caplog):
 
 def test_local_warnings_cannot_be_overridden_by_high_score(monkeypatch):
     ask = Mock(return_value='{"score":10,"material_errors":[]}')
-    monkeypatch.setattr(verifier, "_ask", ask)
+    monkeypatch.setenv("GROQ_API_KEY", "fixture")
+    monkeypatch.setenv("WRITER_FALLBACK_MODELS", "")
+    monkeypatch.setattr(verifier, "_complete", ask)
     _, result = verifier.verify_and_repair("Deployed 12 GPUs [1].",
                                          [{"url": "https://example.org", "snippet": "Listed 12 GPUs."}])
     assert ask.call_count == 2  # one review and one bounded repair attempt
@@ -126,7 +128,9 @@ def test_recheck_failure_preserves_prior_review(monkeypatch):
     responses = Mock(side_effect=['{"score":8,"material_errors":[{"sentence":"Claim [1].",'
                                   '"cited_source":1,"evidence_excerpt":"Evidence","issue":"Scope"}]}',
                                   TimeoutError()])
-    monkeypatch.setattr(verifier, "_ask", responses)
+    monkeypatch.setenv("GROQ_API_KEY", "fixture")
+    monkeypatch.setenv("WRITER_FALLBACK_MODELS", "")
+    monkeypatch.setattr(verifier, "_complete", responses)
     monkeypatch.setattr(verifier, "_repair", lambda *args: "Revised [1].")
     body, review = verifier.verify_and_repair("Claim [1].", [{"url": "https://example.org", "snippet": "Evidence"}])
     assert body == "Claim [1]." and review["review_status"] == "needs_review"
@@ -149,11 +153,11 @@ def test_recovered_provider_failure_is_recorded(monkeypatch):
     assert review["diagnostics"]["failed_attempts"][0]["provider"] == "groq"
 
 
-def run_mock_review(monkeypatch, replies):
+def run_mock_review(monkeypatch, replies, chain="gemini/test-lite,groq/third"):
     monkeypatch.setenv("GROQ_API_KEY", "fixture-key")
     monkeypatch.setenv("GEMINI_API_KEY", "fixture-gemini")
     monkeypatch.setenv("PLANNER_MODEL", "groq/openai/gpt-oss-20b")
-    monkeypatch.setenv("WRITER_FALLBACK_MODELS", "gemini/test-lite,groq/third")
+    monkeypatch.setenv("WRITER_FALLBACK_MODELS", chain)
     complete = Mock(side_effect=replies)
     monkeypatch.setattr(verifier.litellm, "completion", complete)
     _, review = verifier.verify_and_repair("Confidential paper [1].",
@@ -196,8 +200,8 @@ def test_terminal_rejections_are_redacted(monkeypatch, caplog, status, code):
         assert value not in str(review) and value not in caplog.text
 
 
-def test_verifier_does_not_continue_after_bounded_fallback(monkeypatch):
-    complete, review = run_mock_review(monkeypatch, [rejection("json_validate_failed"), rejection("rate_limit_exceeded", 429)])
+def test_one_fallback_with_two_configured_models(monkeypatch):
+    complete, review = run_mock_review(monkeypatch, [rejection("json_validate_failed"), rejection("rate_limit_exceeded", 429)], "gemini/test-lite")
     assert complete.call_count == 2 and review["review_status"] == "review_unavailable"
     assert [f["error_subtype"] for f in review["diagnostics"]["failed_attempts"]] == [
         "json_validate_failed", "rate_limit_exceeded"]
@@ -217,3 +221,69 @@ def test_json_body_subtype_uses_only_structured_fields():
     assert verifier.provider_error(error) == (400, "invalid_request_error")
     error.body = '{"error":{"type":"invalid_request_error","code":"context_length_exceeded"}}'
     assert verifier.provider_error(error) == (400, "context_length_exceeded")
+
+
+def model_reply(content):
+    answer = Mock()
+    answer.choices = [Mock(message=Mock(content=content))]
+    return answer
+
+
+@pytest.mark.parametrize("content,score,state", [
+    ('```json\n{"score":"8.5","material_errors":[]}\n```', 8.5, "needs_review"),
+    ('{"metadata":{"provider":"fixture"},"review":{"score":"9.25","material_errors":null}}', 9.25, "completed"),
+    ('JSON: {"score":10,"material_errors":[]}', 10, "completed"),
+    ('Here is the JSON:\n```json\n{"score":"9.0","material_errors":[]}\n```', 9, "completed"),
+])
+def test_normalized_fallback_review(monkeypatch, content, score, state):
+    complete, result = run_mock_review(monkeypatch, [rejection("json_validate_failed"), model_reply(content)])
+    assert complete.call_count == 2
+    assert result["score"] == score and result["review_status"] == state
+    first, = result["diagnostics"]["failed_attempts"]
+    assert first["error_subtype"] == "json_validate_failed"
+
+
+@pytest.mark.parametrize("content,category", [
+    ("", "malformed_json"), (None, "malformed_json"), ("{", "malformed_json"),
+    ("{}", "missing_field"), ('{"score":10}', "missing_field"),
+    ('{"material_errors":[]}', "missing_field"),
+    ('{"score":"9/10","material_errors":[]}', "invalid_value"),
+    ('{"score":true,"material_errors":[]}', "invalid_value"),
+    ('{"score":11,"material_errors":[]}', "invalid_value"),
+    ('{"score":5,"score":10,"material_errors":[]}', "invalid_value"),
+    ('{"score":9,"material_errors":[{}]}', "missing_field"),
+    ('{"score":9,"material_errors":[],"Confidential paper":"Sensitive excerpt"}', "unexpected_field"),
+    ('{"score":10,"material_errors":[]} {"score":0}', "malformed_json"),
+])
+def test_unavailable_after_two_rejections(monkeypatch, caplog, content, category):
+    complete, result = run_mock_review(monkeypatch, [
+        rejection("json_validate_failed"), model_reply(content)], "gemini/test-lite")
+    assert complete.call_count == 2
+    assert result["score"] is None and result["review_status"] == "review_unavailable"
+    first, second = result["diagnostics"]["failed_attempts"]
+    assert first["provider"] == "groq" and first["error_subtype"] == "json_validate_failed"
+    assert second["model"] == "gemini/test-lite"
+    assert second["error_subtype"] == second["validation_category"] == category
+    assert second["http_status"] is None
+    for secret in ("fixture-key", "fixture-gemini", "Confidential paper", "Sensitive excerpt", verifier.REVIEW_PROMPT):
+        assert secret not in str(result) and secret not in caplog.text
+
+
+def test_final_model_can_recover_after_local_validation_failure(monkeypatch):
+    complete, result = run_mock_review(monkeypatch, [
+        rejection("json_validate_failed"), model_reply('{"score":8}'),
+        model_reply('{"score":9.3,"material_errors":[]}')])
+    assert result["review_status"] == "completed" and result["score"] == 9.3
+    assert [c.kwargs["model"] for c in complete.call_args_list] == [
+        "groq/openai/gpt-oss-20b", "gemini/test-lite", "groq/third"]
+    assert [a["error_subtype"] for a in result["diagnostics"]["failed_attempts"]] == [
+        "json_validate_failed", "missing_field"]
+
+
+def test_verifier_stops_after_two_switches(monkeypatch):
+    complete, result = run_mock_review(monkeypatch, [
+        model_reply("broken"), model_reply("{}"), model_reply('{"score":-1,"material_errors":[]}')
+    ], "gemini/test-lite,groq/third,gemini/fourth")
+    assert complete.call_count == 3 and result["review_status"] == "review_unavailable"
+    assert [a["error_subtype"] for a in result["diagnostics"]["failed_attempts"]] == [
+        "malformed_json", "missing_field", "invalid_value"]

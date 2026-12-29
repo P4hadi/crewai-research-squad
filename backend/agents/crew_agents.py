@@ -124,33 +124,44 @@ def _transient_reason(error: BaseException) -> str | None:
     return None
 
 
+class VerifierResponseError(ValueError):
+    """Rejected review output. Never retain the rejected text in the error."""
+
+    def __init__(self, category: str):
+        self.category = category if category in {
+            "malformed_json", "missing_field", "unexpected_field", "invalid_value"
+        } else "invalid_value"
+        super().__init__(self.category)
+
+
 def with_model_fallback(role: str, primary: str, call: Callable[[str], T], *, retry: bool = False) -> T:
     """Allow one optional retry on the primary, then one attempt per remaining model."""
     chain = _fallback_chain(primary)
     if not chain:
         raise ValueError(f"No configured provider key for {role}")
-    verifier_retry = False
+    # At most two switches, even when a typed HTTP 400 precedes bad output.
+    if role == "Claim Verifier":
+        chain = chain[:3]
     for index, model in enumerate(chain):
-        attempts = 2 if retry and index == 0 else 1
+        attempts = 2 if retry and role != "Claim Verifier" and index == 0 else 1
         for attempt in range(attempts):
             try:
                 return call(model)
             except Exception as exc:
-                if verifier_retry:
-                    raise
                 status, subtype = provider_error(exc)
                 if status in (401, 403) or subtype in _TERMINAL_CODES:
                     raise
-                if status == 400:
+                if role == "Claim Verifier" and isinstance(exc, VerifierResponseError):
+                    reason = exc.category
+                elif status == 400:
                     if role != "Claim Verifier" or subtype not in _VERIFIER_REJECTIONS:
                         raise
-                    verifier_retry = True
                     reason = subtype
                 else:
                     reason = _transient_reason(exc)
                 if not reason:
                     raise
-                if not verifier_retry and attempt + 1 < attempts and reason != "empty response":
+                if attempt + 1 < attempts and reason != "empty response":
                     logger.warning("%s model %s unavailable (%s); retrying once in 5s", role, model, reason)
                     time.sleep(5)
                     continue

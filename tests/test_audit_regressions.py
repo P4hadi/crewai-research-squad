@@ -39,7 +39,9 @@ def test_comparator_reaches_one_repair_and_final_review(monkeypatch, fixed):
     answer = '{"score":10,"material_errors":[]}'
     replacement = ROW.replace("<", ">") if fixed else ROW
     ask = Mock(side_effect=[answer, json.dumps({"replacements": [replacement]}), answer])
-    monkeypatch.setattr(claim_verifier, "_ask", ask)
+    monkeypatch.setenv("GROQ_API_KEY", "fixture")
+    monkeypatch.setenv("WRITER_FALLBACK_MODELS", "")
+    monkeypatch.setattr(claim_verifier, "_complete", ask)
     # Isolate quantitative review from the report's independent word-count guardrail.
     monkeypatch.setattr(claim_verifier, "report_guardrail", lambda draft, _: (True, draft.raw))
     body, review = claim_verifier.verify_and_repair(BODY, [{"url": "https://example.edu", "snippet": EVIDENCE}])
