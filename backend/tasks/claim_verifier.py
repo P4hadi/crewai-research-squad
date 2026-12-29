@@ -8,9 +8,12 @@ import re
 from types import SimpleNamespace
 
 import litellm
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from backend.agents.crew_agents import INPUT_SIZE_ERRORS, provider_error, research_model, with_model_fallback, writer_model
+from backend.agents.crew_agents import (
+    INPUT_SIZE_ERRORS, VerifierResponseError, provider_error, research_model,
+    with_model_fallback, writer_model,
+)
 from backend.tasks.quantity_checks import quantity_flags
 from backend.tasks.crew_tasks import citation_ids, report_guardrail
 from backend.tools.search_tools import WRITER_SNIPPET_CHARS, authority_tier
@@ -52,7 +55,7 @@ dates, populations and uncertainty. Remove unsupported specifics. Return only JS
 class Claim(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     sentence: str = Field(min_length=1)
-    cited_source: int = Field(ge=1)
+    cited_source: int = Field(ge=1, strict=True)
     evidence_excerpt: str
     issue: str = Field(min_length=1)
 
@@ -68,7 +71,62 @@ class Review(BaseModel):
 _request = ContextVar("review_request", default=None)
 
 
-def _ask(model: str, prompt: str, payload: dict) -> str:
+def _unique_fields(pairs: list[tuple]) -> dict:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise VerifierResponseError("invalid_value")
+    return obj
+
+
+def _parse_review(raw: str, body: str, evidence: dict) -> Review:
+    """Accept a single review, with optional presentation markup or metadata."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise VerifierResponseError("malformed_json")
+    text = re.sub(r"^(?:here is the json|json|review):\s*", "", raw.strip(), flags=re.I)
+    fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.I | re.S)
+    if fence:
+        text = fence[1]
+    try:
+        data = json.loads(text, object_pairs_hook=_unique_fields)
+    except VerifierResponseError:
+        raise
+    except (ValueError, RecursionError):
+        raise VerifierResponseError("malformed_json") from None
+    if not isinstance(data, dict):
+        raise VerifierResponseError("invalid_value")
+
+    # Discard presentation metadata only. Never discard unknown findings.
+    for key in ("metadata", "model", "timestamp"):
+        data.pop(key, None)
+    if set(data) in ({"review"}, {"result"}):
+        data = next(iter(data.values()))
+        if not isinstance(data, dict):
+            raise VerifierResponseError("invalid_value")
+    score = data.get("score")
+    if isinstance(score, str) and re.fullmatch(r"\d+(?:\.\d+)?", score.strip()):
+        data["score"] = float(score)
+    # Only an explicitly present null can stand for an empty collection.
+    if "material_errors" in data and data["material_errors"] is None:
+        data["material_errors"] = []
+    try:
+        review = Review.model_validate(data)
+    except ValidationError as exc:
+        kind = exc.errors(include_input=False, include_context=False, include_url=False)[0]["type"]
+        category = {"missing": "missing_field", "extra_forbidden": "unexpected_field"}.get(kind, "invalid_value")
+        raise VerifierResponseError(category) from None
+
+    for claim in review.material_errors:
+        source = evidence.get(claim.cited_source)
+        cited = citation_ids(claim.sentence)
+        if source is None or claim.sentence not in body or (cited and claim.cited_source not in cited):
+            raise VerifierResponseError("invalid_value")
+        # Display only evidence actually supplied by the approver.
+        if not claim.evidence_excerpt or claim.evidence_excerpt not in source["excerpt"]:
+            claim.evidence_excerpt = source["excerpt"]
+    return review
+
+
+def _ask(model: str, prompt: str, payload: dict) -> Review | str:
     role = "Claim Verifier" if prompt == REVIEW_PROMPT else "Claim repair"
     request = payload
 
@@ -84,7 +142,10 @@ def _ask(model: str, prompt: str, payload: dict) -> str:
             meta.update(provider=provider, model=f"{provider}/{safe_name}",
                         request_chars=chars, approx_input_tokens=(chars + 3) // 4)
         try:
-            return _complete(selected, prompt, request)
+            response = _complete(selected, prompt, request)
+            if role == "Claim Verifier":
+                return _parse_review(response, request["report"], request["sources"])
+            return response
         except Exception as exc:
             failure = _failure(exc)
             if (role == "Claim Verifier" and failure["http_status"] == 400
@@ -105,6 +166,9 @@ def _ask(model: str, prompt: str, payload: dict) -> str:
 
 def _failure(exc: Exception) -> dict:
     # Never serialize a provider message, body, headers or failed_generation.
+    if isinstance(exc, VerifierResponseError):
+        return {"error_type": "ValidationError", "http_status": None, "error_code": None,
+                "error_subtype": exc.category, "validation_category": exc.category}
     status, subtype = provider_error(exc)
     return {"error_type": type(exc).__name__, "http_status": status,
             "error_code": subtype or status, "error_subtype": subtype}
@@ -231,17 +295,8 @@ def _review(body: str, evidence: dict, warnings: list[dict]) -> Review:
     payload = {"report": body, "sources": evidence}
     if warnings:
         payload["checks"] = [{"sentence": flag["sentence"], "issue": flag["issue"]} for flag in warnings]
-    review = Review.model_validate_json(_ask(model, REVIEW_PROMPT, payload))
-    for claim in review.material_errors:
-        source = evidence[claim.cited_source]
-        if claim.sentence not in body:
-            raise ValueError("Unmatched sentence")
-        cited = citation_ids(claim.sentence)
-        if cited and claim.cited_source not in cited:
-            raise ValueError("Source does not match the sentence")
-        # Display only evidence actually supplied by the approver.
-        if not claim.evidence_excerpt or claim.evidence_excerpt not in source["excerpt"]:
-            claim.evidence_excerpt = source["excerpt"]
+    review = _ask(model, REVIEW_PROMPT, payload)
+    assert isinstance(review, Review)
     return review
 
 

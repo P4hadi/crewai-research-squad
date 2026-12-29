@@ -44,8 +44,9 @@ def draft(claim):
 
 def run(monkeypatch, sentence, evidence, replies):
     ask = Mock(side_effect=replies)
-    monkeypatch.setattr(verifier, "_ask", ask)
     monkeypatch.setenv("GROQ_API_KEY", "fixture")
+    monkeypatch.setenv("WRITER_FALLBACK_MODELS", "")
+    monkeypatch.setattr(verifier, "_complete", ask)
     monkeypatch.setenv("GEMINI_API_KEY", "fixture")
     source = {"url": "https://pib.gov.in/item", "snippet": evidence}
     body, review = verifier.verify_and_repair(draft(sentence), [source])

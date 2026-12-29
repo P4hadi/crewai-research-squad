@@ -86,7 +86,9 @@ def test_eight_of_ten_renumbered_with_grouped_and_repeated_ids():
 ])
 def test_local_warnings_reach_the_single_repair_even_after_a_clean_score(monkeypatch, sentence, excerpt, expected):
     ask = Mock(return_value='{"score":9.5,"material_errors":[]}')
-    monkeypatch.setattr(verifier, "_ask", ask)
+    monkeypatch.setenv("GROQ_API_KEY", "fixture")
+    monkeypatch.setenv("WRITER_FALLBACK_MODELS", "")
+    monkeypatch.setattr(verifier, "_complete", ask)
     _, result = verifier.verify_and_repair(sentence, [{"url": "https://example.edu", "snippet": excerpt}])
     assert ask.call_count == 2
     assert "checks" in ask.call_args_list[0].args[2]
