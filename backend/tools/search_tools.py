@@ -367,7 +367,8 @@ def invalid_display_title(value: str) -> bool:
     hostname = re.fullmatch(r"(?:https?://)?(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?/?", value, re.I)
     address = re.search(r"(?i)\b(?:the honorable|chairman|chairwoman|chairperson|office building)\b"
                         r"|\b[A-Z]{2}\s+\d{5}(?:-\d{4})?\b", value)
-    return bool(hostname or address)
+    spaced_banner = re.fullmatch(r"(?:[A-Za-z]\s+){8,}[A-Za-z]", value)
+    return bool(hostname or address or spaced_banner)
 
 
 def clean_title(title: str, url: str, snippet: str = "") -> str:
