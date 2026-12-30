@@ -47,7 +47,7 @@ from backend.tools.search_tools import (
     search_tavily_results,
 )
 from datetime import datetime, timezone
-from .tools.bibliography import bibtex_entry, publication_year
+from .tools.bibliography import bibtex_entry, lead_author, publication_year
 import subprocess
 from .models import SessionCreate, SourceResponse, SourceApprove, SessionStatus
 from .tasks.crew_tasks import NUMERIC_CITATION, citation_ids, prose_word_count
@@ -266,10 +266,16 @@ async def _check_with_backfill(topic: str, ranked: list[dict], audit: dict | Non
     checked = await check_candidates(ranked, audit)
     primary = [row for row in checked if row.get("link_status") == "ok"
                and authority_rank(row["url"], row.get("title")) <= 2]
-    if len(curate(primary, 5)) >= 5:
+    if audit is not None:
+        audit["backfill_query_yield"] = 0
+        audit["backfill_query_ran"] = False
+    before = len(curate(primary, 5))
+    if before >= 5:
         return checked
 
     query = f"{topic[:280]} primary study empirical results (site:edu OR site:gov OR site:ac.uk OR site:nature.com)"
+    if audit is not None:
+        audit["backfill_query_ran"] = True
     results = await asyncio.to_thread(search_tavily_results, query)
     seen = {row["url"] for row in ranked}
     extra = []
@@ -280,9 +286,13 @@ async def _check_with_backfill(topic: str, ranked: list[dict], audit: dict | Non
             seen.add(url)
     if extra:
         counts = {}
-        checked.extend(await check_candidates(extra, counts))
+        additions = await check_candidates(extra, counts)
+        checked.extend(additions)
         ranked.extend(extra)
         if audit is not None:
+            # Net distinct, usable studies after publication and publisher deduplication.
+            healthy = [item for item in additions if item.get("link_status") == "ok"]
+            audit["backfill_query_yield"] = max(0, len(curate(primary + healthy, 10)) - before)
             for key, value in counts.items():
                 audit[key] = audit.get(key, 0) + value
     return checked
@@ -513,7 +523,12 @@ def writer_evidence(sources: list[dict], model: str) -> str:
             title = source["title"][:120] if compact else source["title"]
             # Python owns the final URLs. Do not spend Groq tokens on long query strings.
             url = "" if compact else f"\n    URL: {source['url']}"
-            rows.append(f"[{source['citation_num']}] **{title}**{url}\n"
+            record = {**source, **(source.get("citation_metadata") or {})}
+            year = publication_year(record)
+            lead = lead_author(record)
+            if lead:
+                title = f"{lead} - {title}"
+            rows.append(f"[{source['citation_num']}] **{title}** (publication year: {year or 'unknown'}){url}\n"
                         f"    Snippet: {source['snippet'][:limit]}")
         return "\n".join(rows)
 

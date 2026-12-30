@@ -246,10 +246,24 @@ class ResearchCrewTasks:
                 previous_rejection = draft
             return valid, feedback
 
+        grounding = """
+        Give priority to each study's own findings in [Primary Abstract | Year: YYYY].
+        Attribute a result in Related Work or a blog to the original investigators by
+        name ("citing <original authors>") and cite the approved document. Omit
+        secondary statistics if their origin is unclear. Use one comparison row per
+        underlying study or cohort even if multiple documents summarize the findings.
+        Include publication year, sample size (N), population, site and follow-up
+        whenever available in each citing paragraph and each table Scope and status
+        cell. Identify the actual study period separately. Preserve the metric's
+        denominator (e.g. per 1,000 LOC) and both baseline and treatment values.
+        Report primary null or contrary findings alongside secondary gains and in the
+        conclusion, including differences between phases. Never infer equivalence from
+        nonsignificance. Never use instruction examples as source facts.
+        """
         return Task(
             description=self.report_config["report_writing_task"]["description"]
                         .replace("{minimum_sources}", str(MIN_SOURCES))
-                        .replace("{maximum_sources}", str(MAX_SOURCES)),
+                        .replace("{maximum_sources}", str(MAX_SOURCES)) + grounding,
             expected_output=self.report_config["report_writing_task"]["expected_output"],
             agent=agent,
             guardrail=validate_report,

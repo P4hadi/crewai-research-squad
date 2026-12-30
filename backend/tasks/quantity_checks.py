@@ -271,12 +271,113 @@ def _overclaim(sentence):
     return False
 
 
+def _outcome_key(label, outcome):
+    """Key a suspected repeat by lead outcome, direction, magnitude and unit."""
+    measurement = next((m for m in _measures(outcome) if m.unit != "year"), None)
+    if not measurement:
+        return None
+    endpoint = re.split(r"[;|]|\b(?:and|alongside|with)\b", outcome.casefold())[0]
+    metrics = {
+        "tasks": r"\btasks?\b|\bthroughput\b|\bwork items?\b",
+        "commits": r"\bcommits?\b",
+        "duration": r"\b(?:duration|time|speed|latency)\b",
+        "accuracy": r"\baccuracy\b",
+        "retention": r"\bretention\b",
+        "attrition": r"\b(?:attrition|resignations?|turnover)\b",
+        "security": r"\bvulnerabilit(?:y|ies)\b",
+    }
+    for topic in (endpoint, label.casefold()):
+        metric = next((name for name, pattern in metrics.items() if re.search(pattern, topic)), None)
+        if metric:
+            if metric == "tasks" and re.search(r"\b(?:duration|time|speed|latency|faster)\b", topic):
+                metric = "duration"
+            break
+    if not metric:
+        words = _label_words(label + " " + outcome[:measurement.position])
+        metric = tuple(sorted(words - {"volume", "change", "gain", "increase", "reduction"}))
+    if not metric:
+        return None
+    if re.search(r"(?i)\b(?:fewer|lower|declin\w*|fell|drop\w*|decreas\w*|reduc\w*)\b", endpoint):
+        direction = "down"
+    elif re.search(r"(?i)\b(?:greater|higher|more|increas\w*|rose|gain\w*|grew)\b", endpoint):
+        direction = "up"
+    else:
+        direction = ""
+    return (metric, measurement.total, measurement.unit, measurement.comparator), direction
+
+
+def _year(source):
+    for row in (source, source.get("citation_metadata") or {}):
+        for field in ("year", "publication_year", "publication_date", "published_date"):
+            year = re.match(r"^(?:19|20)\d{2}\b", str(row.get(field) or ""))
+            if year:
+                return year[0]
+    marker = re.match(r"\[Primary Abstract \| Year: (\d{4})\]", source["excerpt"])
+    return marker[1] if marker else None
+
+
+def _study_flags(body, evidence, years):
+    prior = {}
+    body = re.split(r"(?im)^#{1,3}\s+References\b", body, maxsplit=1)[0]
+    for block in re.split(r"\n\s*\n", body):
+        prose = " ".join(line for line in block.splitlines() if not line.lstrip().startswith(("#", "|")))
+        warned = set()
+        scope = metric = None
+        for line in block.splitlines():
+            table = line.lstrip().startswith("|")
+            if not table:
+                scope = metric = None
+                if line.lstrip().startswith("#"):
+                    continue
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")] if table else []
+            if table and scope is None:
+                scope = next((j for j, h in enumerate(cells) if re.search(r"(?i)\bscope\b", h)), -1)
+                metric = next((j for j, h in enumerate(cells) if re.search(r"(?i)\b(?:outcomes?|metrics?|results?|findings?)\b", h)), 1)
+                continue
+            for sentence in ([line] if table else _END.split(line)):
+                ids = {int(n) for group in _CITE.findall(sentence) for n in group.split(",")} & evidence.keys()
+                if not ids:
+                    continue
+
+                def finding(code, i, issue):
+                    return dict(sentence=sentence.strip(), cited_source=i, evidence_excerpt=evidence[i]["excerpt"],
+                                issue=issue, check_type=code)
+
+                context = prose
+                if table:
+                    context = cells[scope] if 0 <= scope < len(cells) else ""
+                for i in sorted(ids & years.keys()):
+                    if not re.search(r"\b" + years[i] + r"\b", context) and (table or i not in warned):
+                        where = "scope cell" if table else "paragraph"
+                        yield finding("missing_publication_year", i,
+                                      f"Include publication year {years[i]} for [{i}] in the {where}.")
+                        warned.add(i)
+                if table and metric < len(cells):
+                    key = _outcome_key(cells[0], cells[metric])
+                    if not key:
+                        continue
+                    signature, direction = key
+                    history = prior.setdefault(signature, [])
+                    for previous, trend in history:
+                        if trend and direction and trend != direction:
+                            continue
+                        if previous.isdisjoint(ids):
+                            yield finding("duplicate_table_outcome", min(ids),
+                                          f"Check for the same study as {sorted(previous)}. If repeated, "
+                                          "identify its authors and replace this row with a distinct primary endpoint.")
+                            break
+                    history.append((ids, direction))
+
+
 def quantity_flags(body: str, evidence: dict) -> list[dict]:
     """Flag possible discrepancies. No provider, filesystem or model dependencies."""
-    passages = {i: [part for part in _END.split(row["excerpt"]) if part.strip()]
+    # Publication dates label the citation, not the measurement period.
+    marker = re.compile(r"^\[Primary Abstract \| Year: (?:\d{4}|unknown)\]\s*")
+    passages = {i: [part for part in _END.split(marker.sub("", row["excerpt"])) if part.strip()]
                 for i, row in evidence.items()}
     numbers = {i: [v for part in parts for v in _measures(part)] for i, parts in passages.items()}
-    flags = []
+    years = {i: year for i, row in evidence.items() if (year := _year(row))}
+    flags = list(_study_flags(body, evidence, years))
     rows, prose, header = [], [], []
     for line in body.splitlines():
         if re.match(r"^#{1,3}\s+References\b", line, re.I):
@@ -332,6 +433,8 @@ def quantity_flags(body: str, evidence: dict) -> list[dict]:
                         rows.append((q, set(ids), header))
                     else:
                         prose.append((q, set(ids)))
+                if q.unit == "year" and any(str(q.value) == years.get(i) for i in ids):
+                    continue
                 problem = _compare(q, candidates)
                 if problem:
                     kind, (i, v), reason = problem
