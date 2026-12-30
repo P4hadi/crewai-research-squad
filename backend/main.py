@@ -114,6 +114,13 @@ def compact_citations(body: str, sources: list[dict], verification: dict) -> tup
     for claim in verification.get("flagged_claims", []):
         claim["cited_source"] = mapping.get(claim["cited_source"])
         claim["sentence"] = NUMERIC_CITATION.sub(lambda m: replace_group(m, register=False), claim["sentence"])
+        def remap_issue(match):
+            numbers = [int(n) for n in match[2].split(",")]
+            remapped = [str(mapping[n]) for n in numbers if n in mapping]
+            return match[1] + ("[" + ", ".join(remapped) + "]" if remapped else "(not cited)")
+        if "issue" in claim:
+            claim["issue"] = re.sub(r"(?i)(\b(?:source|reference)\s+)\[(\d+(?:\s*,\s*\d+)*)\]",
+                                    remap_issue, claim["issue"])
     cited = [dict(sources[old - 1], citation_num=new) for old, new in mapping.items()]
     return body, cited
 

@@ -80,7 +80,7 @@ def test_registry_and_pdf_conclusions_survive_budget():
     assert pdf["abstract"] == "We studied Java."
     snippet = search.grounded_excerpt("Motivation. " * 250 + "Results: No significant difference in phase two.",
                                       "Related work: 26% higher.", 2026)
-    assert len(snippet) <= 1000 and "No significant difference" in snippet
+    assert len(snippet) <= search.WRITER_SNIPPET_CHARS and "No significant difference" in snippet
 
 
 @pytest.mark.parametrize("marker", ["Recommended articles", "Related articles", "People also read", "93% match"])

@@ -15,6 +15,7 @@ from backend.agents.crew_agents import (
     with_model_fallback, writer_model,
 )
 from backend.tasks.quantity_checks import quantity_flags, undated_population_stat
+from backend.tools.sentences import split_sentences
 from backend.tasks.crew_tasks import NUMERIC_CITATION, citation_ids, report_guardrail
 from backend.tools.bibliography import lead_author, publication_year
 from backend.tools.search_tools import WRITER_SNIPPET_CHARS, authority_tier
@@ -42,6 +43,15 @@ Check subgroup vs total denominators, including across sentences. Flag current n
 and workforce estimates missing a measurement year. For Indian hospitals, require a
 jurisdictional basis for HIPAA/GDPR. A diagnostic accuracy study alone cannot demonstrate
 shorter waits, fewer journeys, fewer complications or better health outcomes.
+Only use "significantly" or "statistically significant" when the cited excerpt
+explicitly establishes statistical significance (reported p < 0.05 or an explicit
+source-reported non-overlapping confidence-interval comparison). Require explicit
+non-significance when reported. Do not infer significance from unequal point estimates.
+Preserve combined and multi-tier labels: "some or high concern" is not "high risk";
+13 some + 4 high does not mean 17 high. Distinguish background condition prevalence
+from evaluated model sensitivity, specificity or AUC in every Measured outcome cell.
+Professional recommendations ("recommends", "suggests") are not universal mandates
+("requires", "mandates"). Flag that inflation.
 Check deterministic warnings against the excerpts. Preserve uncertainty if the source
 itself is inconsistent. Never invent a corrected count, date, endpoint or legal basis.
 Score 0-10: factual/unit/scope accuracy 4, source authority 2, analytical depth 2,
@@ -264,7 +274,7 @@ _TOTAL = re.compile(
     r"(?:participants|patients|studies|trials|records|subjects|people|models)\b"
 )
 _SHARE = re.compile(
-    r"(?i)\b(\d[\d,]*)\b\s*(?:(?:out of|of|/)\s*(\d[\d,]*)\b)?"
+    r"(?i)(?<![\w.])(\d[\d,]*)\b\s*(?:(?:out of|of|/)\s*(\d[\d,]*)\b)?"
     r"(?:\s+(?:participants|patients|studies|trials|records|subjects|models))?"
     r"\s*,?\s*(?:(?:or|representing|accounting for|stated as|reported as|i\.e\.)\s*|\(\s*|=\s*)"
     r"(\d+(?:\.\d+)?)\s*%"
@@ -280,6 +290,9 @@ def _population(text: str) -> int | None:
 
 def _arithmetic_issues(sentence: str, excerpt: str, prior: int | None) -> list[str]:
     issues = []
+    # Mask confidence levels before count/share matching (0.67 (95%CI ...) is not 67/95).
+    sentence = re.sub(r"(?i)\b(?:90|95|99)\s*%\s*(?:CI\b|confidence intervals?\b)",
+                      lambda m: " " * len(m[0]), sentence)
     for pair in _SHARE.finditer(sentence):
         count, total, percent = pair.groups()
         count = int(count.replace(",", ""))
@@ -304,7 +317,7 @@ def local_flags(body: str, evidence: dict) -> list[dict]:
         if line.startswith("#"):
             populations.clear()
             continue
-        for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z])", line.strip()):
+        for sentence in split_sentences(line.strip()):
             ids = sorted(citation_ids(sentence) & evidence.keys())
             if not ids:
                 continue
@@ -350,16 +363,41 @@ def _review(body: str, evidence: dict, warnings: list[dict]) -> Review:
     return review
 
 
-def _repair_targets(findings: list[dict]) -> list[Claim]:
-    # The writer returns one replacement per distinct span, even if two checks disagree with it.
-    targets = {}
+def _repair_targets(findings: list[dict], body: str | None = None) -> list[Claim]:
+    """Coalesce overlapping spans; keep each distinct reason once per edit."""
+    groups = []
     for finding in findings:
         sentence = finding["sentence"]
-        if sentence in targets:
-            targets[sentence].issue += " " + finding["issue"]
+        start = body.find(sentence) if body is not None and body.count(sentence) == 1 else None
+        end = start + len(sentence) if start is not None else None
+        groups.append([start, end, [finding]])
+    if body is not None:
+        groups.sort(key=lambda group: group[0] if group[0] is not None else len(body))
+    merged = []
+    for start, end, items in groups:
+        previous = merged[-1] if merged else None
+        if (previous is not None and start is not None and previous[0] is not None
+                and start < previous[1]):
+            previous[1] = max(previous[1], end)
+            previous[2].extend(items)
         else:
-            targets[sentence] = Claim(**{k: finding[k] for k in Claim.model_fields})
-    return list(targets.values())
+            # Also support callers without a document, merging exact duplicate targets.
+            same = next((g for g in merged if g[2][0]["sentence"] == items[0]["sentence"]), None)
+            if same is not None:
+                same[2].extend(items)
+            else:
+                merged.append([start, end, items])
+    targets = []
+    for start, end, items in merged:
+        first = items[0]
+        reasons = list(dict.fromkeys(item["issue"] for item in items))
+        if len({item["cited_source"] for item in items}) > 1:
+            reasons = list(dict.fromkeys(f"source [{item['cited_source']}]: {item['issue']}" for item in items))
+        targets.append(Claim(
+            sentence=body[start:end] if start is not None else first["sentence"],
+            cited_source=first["cited_source"], evidence_excerpt=first["evidence_excerpt"],
+            issue=" ".join(reasons)))
+    return targets
 
 
 def _repair(body: str, claims: list[Claim], evidence: dict) -> str:
@@ -428,7 +466,9 @@ def _apply_repair(body: str, claims: list[Claim], source_count: int, replacement
         replacement = " ".join(replacement.splitlines())
         ids = citation_ids(replacement)
         if (ids != citation_ids(original) or any(i < 1 or i > source_count for i in ids)
-                or re.search(r"\[[^\]]*\d[^\]]*\]", NUMERIC_CITATION.sub("", replacement))):
+                or re.search(r"\[[^\]]*\d[^\]]*\]",
+                             re.sub(r"\[\d[\d,]*\s*/\s*\d[\d,]*\]", "",
+                                    NUMERIC_CITATION.sub("", replacement)))):
             raise RepairValidationError("altered_citation")
         if not re.search(r"\w", NUMERIC_CITATION.sub("", replacement)):
             raise RepairValidationError("missing_revised_text")
@@ -497,7 +537,7 @@ def verify_and_repair(body: str, sources: list[dict]) -> tuple[str, dict]:
                 break
             result["message"] = "Repair or recheck unavailable. Showing the original draft and its review."
             metadata["stage"] = "repair"
-            targets = _repair_targets(findings)
+            targets = _repair_targets(findings, body)
             repair_targets = _audit_rows([target.model_dump() for target in targets])
             revised = _repair(body, targets, evidence)
             metadata["stage"] = "recheck"

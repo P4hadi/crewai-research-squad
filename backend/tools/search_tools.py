@@ -21,6 +21,7 @@ from .bibliography import (
     arxiv_identifier, arxiv_metadata, citation_metadata, crossref_metadata, display_title,
     linked_metadata, source_doi, publication_year,
 )
+from .sentences import split_sentences
 from crewai.tools import tool
 import requests
 from dotenv import load_dotenv
@@ -127,7 +128,7 @@ def authority_tier(url: str, title: str = "") -> str:
 
 MIN_SOURCES = max(1, min(10, int(os.getenv("MIN_SOURCES", "5"))))
 MAX_SOURCES = max(MIN_SOURCES, min(10, int(os.getenv("MAX_SOURCES", "10"))))
-WRITER_SNIPPET_CHARS = 1000
+WRITER_SNIPPET_CHARS = 1700
 
 
 _FOOTER = re.compile(
@@ -139,29 +140,75 @@ _FOOTER = re.compile(
 )
 
 
+def _trim_primary_abstract(abstract: str, budget: int) -> str:
+    """Keep complete methods/results sentences, restoring their source order."""
+    structured = re.sub(
+        r"(?i)\b(Background|Objectives?|Methods?|Materials and Methods|Results?|Findings|Conclusions?)\s*:[ \t]*",
+        r"\n\1: ", abstract)
+    candidates = []
+    section = ""
+    for line in structured.splitlines():
+        label = re.match(r"(?i)^(Background|Objectives?|Methods?|Materials and Methods|Results?|Findings|Conclusions?):", line)
+        if label:
+            section = label[1].lower()
+        for sentence in split_sentences(line.strip()):
+            score = 0
+            if section.startswith(("result", "finding")):
+                score += 30
+            if section.startswith(("method", "materials")):
+                score += 15
+            if section.startswith("conclusion"):
+                score += 5
+            if re.search(r"(?i)\b(?:no significant|non-significant|not statistically significant|no clear evidence)\b", sentence):
+                score += 45
+            if re.search(r"(?i)\d.*(?:%|sensitivity|specificity|AUC)|(?:sensitivity|specificity|AUC|p\s*[<=])[^.]*\d", sentence):
+                score += 45
+            if re.search(r"(?i)\bN\s*=\s*[\d,]+|\b[\d,]+\s+(?:patients|participants|subjects|samples|adults|cases|images)\b", sentence):
+                score += 35
+            if re.search(r"(?i)\b(?:found|revealed|showed|results?|outcomes?)\b", sentence):
+                score += 12
+            candidates.append((score, len(candidates), sentence))
+    selected = []
+    seen = set()
+    remaining = budget
+    for score, index, sentence in sorted(candidates, key=lambda row: (-row[0], row[1])):
+        if sentence in seen or len(sentence) + 7 > remaining:
+            continue
+        selected.append((index, sentence))
+        seen.add(sentence)
+        remaining -= len(sentence) + 7
+    if not selected:
+        # A pathological single run-on abstract cannot fit; preserve a whole clause
+        # if possible, otherwise mark the word-boundary truncation explicitly.
+        clauses = re.split(r";\s+", abstract)
+        fitting = next((part for part in clauses if len(part) <= budget), None)
+        return fitting if fitting else abstract[:budget - 6].rsplit(" ", 1)[0] + " [...]"
+    selected.sort()
+    result = ""
+    previous = -1
+    for index, sentence in selected:
+        separator = (" [...] " if index > previous + 1 else " ") if result else ""
+        result += separator + sentence
+        previous = index
+    return result
+
+
 def grounded_excerpt(summary: str, snippet: str, year: str | None) -> str:
     """Keep study results ahead of secondary mentions within one approved snapshot."""
     limit = WRITER_SNIPPET_CHARS
     snippet = clean_snippet(snippet)
     if not isinstance(summary, str) or not summary.strip():
-        return snippet[:limit]
+        return extract_key_sentences(snippet, "", max_chars=limit)
     plain = BeautifulSoup(summary, "html.parser").get_text(" ", strip=True) if "<" in summary else summary
     abstract = " ".join(clean_snippet(plain).split())
     abstract = re.sub(r"(?i)^abstract\b[\s:.-]*", "", abstract)
     abstract = re.split(r"(?i)\b(?:related work|references)\s*:", abstract, maxsplit=1)[0].strip()
     if not abstract:
-        return snippet[:limit]
+        return extract_key_sentences(snippet, "", max_chars=limit)
     label = f"[Primary Abstract | Year: {year or 'unknown'}] "
     budget = limit - len(label)
     if len(abstract) > budget:
-        # Structured abstracts often put the actual endpoint in the final sentences.
-        result = re.search(r"(?i)\b(?:results|findings|conclusions?)\s*:|\b(?:phase|stage)\s+(?:2|II)\s+"
-                           r"(?:revealed|found|showed|indicated)|\b(?:no significant|no clear evidence)\b", abstract)
-        start = result.start() if result else max(budget // 3, len(abstract) - budget * 2 // 3)
-        tail = abstract[start:]
-        if len(tail) > budget - 80:
-            tail = tail[:budget // 2] + " [...] " + tail[-budget // 3:]
-        abstract = abstract[:budget - len(tail) - 7].rsplit(" ", 1)[0] + " [...] " + tail
+        abstract = _trim_primary_abstract(abstract, budget)
     primary = label + abstract
     if snippet and snippet not in abstract and len(primary) + 45 < limit:
         primary += "\n[Search excerpt] " + snippet
@@ -175,6 +222,14 @@ def clean_snippet(text: str) -> str:
         r"|\b(?:recommended (?:papers|articles)|related (?:papers|articles)|similar papers|people also read|readers also viewed|you may also like)\b"
         r"|(?<!\d)\d{1,3}(?:\.\d+)?\s*%\s*match\b", text or "", maxsplit=1)[0]
     lines = []
+    # Drop bibliography tails only at a heading or consecutive numbered references,
+    # not ordinary result lists or bracketed clinical fractions.
+    text = re.split(r"(?im)^\s*#{0,6}\s*(?:references|bibliography)\s*:?\s*$", text, maxsplit=1)[0]
+    tail = re.search(r"(?m)^\s*(?:\[1\]|1[.)])\s+[^\n]+\n\s*(?:\[2\]|2[.)])\s+", text)
+    if tail:
+        candidate = text[tail.start():]
+        if re.search(r"(?i)\b(?:doi|https?://|et al\.|journal|vol\.|pp\.)", candidate):
+            text = text[:tail.start()]
     for line in text.splitlines():
         line = re.sub(r"(?i)^\s*(?:page\s+)?\d{1,4}\s*[-|]\s+(?=[A-Za-z])", "", line)
         if re.match(r"(?i)^\s*(?:citation:|cite this article|how to cite|copyright\b)", line):
@@ -204,7 +259,7 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
     """Prefer descriptive metadata, then evidence headings, sentences and URL slugs."""
 
     generic = re.compile(
-        r"(?i)^(?:temporarily (?:offline|unavailable)|service temporarily unavailable|access denied|under maintenance|policy report|key (?:takeaways|points)|"
+        r"(?i)^(?:client challenge|temporarily (?:offline|unavailable)|service temporarily unavailable|access denied|under maintenance|policy report|key (?:takeaways|points)|"
         r"(?:\w+ )?paper template|[a-z]{2,8}\s+\d+\s*\(\d+\)|.{1,90}\([a-z]{2,9}\)\s+\d+\s*\(\d+\)|"
         r"[a-z]{2,7}\d{2,}|(?:however|therefore|moreover|consequently|furthermore),.*|the ability of\b.*)$|"
         r"^(?:press release(?: page)?|press information bureau|verified source|"
@@ -219,7 +274,7 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
     title = clean
     noise = re.compile(
         r"(?i)[\u2022\u25cf]|\b(?:the (?:key |main )?contributions of this (?:research|study|paper)|"
-        r"out-lined|sys-tematically|creative commons|cc by|terms and conditions|all rights reserved|"
+        r"client challenge|out-lined|sys-tematically|creative commons|cc by|terms and conditions|all rights reserved|"
         r"ISSN|original research|press release|special issue|volume\s+\w+\s*\||"
         r"adv bioeng biomed sci res|review of international studies)\b|(?:\.{3,}|\u2026)(?:\s*[:|\-].*)?$"
     )
@@ -308,7 +363,7 @@ def extract_key_sentences(text: str, query: str, max_chars: int = WRITER_SNIPPET
         if re.match(r"^(?:#{1,6} +|(?:Table|Figure) +\d+[.: -])", line, re.I):
             heading = line
             continue
-        sentences.extend((heading, part) for part in re.split(r"(?<=[.!?])\s+", line))
+        sentences.extend((heading, part) for part in split_sentences(line))
     scored = []
     for index, (heading, sentence) in enumerate(sentences):
         lower = sentence.casefold()
@@ -386,7 +441,7 @@ class _PublicResolver(aiohttp.ThreadedResolver):
 _OUTAGE = re.compile(r"\b(?:temporarily (?:offline|unavailable)|under maintenance|"
                      r"(?:site|website|service) is currently unavailable|scheduled maintenance in progress)\b", re.I)
 _CHALLENGE = re.compile(r"\b(?:just (?:a )?moment|enable javascript and cookies|access denied|"
-                        r"checking your browser|verify (?:you are|you're) human|captcha)\b", re.I)
+                        r"client challenge|checking your browser|verify (?:you are|you're) human|captcha)\b", re.I)
 
 
 def interstitial_status(text: str) -> str | None:
