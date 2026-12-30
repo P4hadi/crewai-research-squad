@@ -5,6 +5,7 @@ import time
 import os
 import re
 from datetime import datetime, timezone
+from session_ui import record_phase, reset_execution, verification_label
 
 st.set_page_config(
     page_title="Autonomous Research Assistant",
@@ -61,6 +62,7 @@ st.sidebar.title("📚 Research History")
 # Move "New Investigation" to the TOP
 if st.sidebar.button("➕ New Investigation", use_container_width=True):
     st.session_state.session_id = None
+    reset_execution(st.session_state, None)
     st.rerun()
 
 st.sidebar.divider()
@@ -75,6 +77,7 @@ for s in sessions:
     status_emoji = "✅" if s['status'] == 'completed' else "⏳"
     if st.sidebar.button(f"{status_emoji} {s['topic'][:20]}...", key=f"h_{s['id']}", use_container_width=True):
         st.session_state.session_id = s['id']
+        reset_execution(st.session_state, s['id'])
         st.rerun()
 
 # Logic
@@ -93,6 +96,7 @@ if st.session_state.get("session_id") is None:
                 st.error("Could not start the investigation. Check the backend connection and try again.")
             else:
                 st.session_state.session_id = session_id
+                reset_execution(st.session_state, session_id)
                 st.rerun()
         else:
             st.warning("Please enter a topic.")
@@ -108,6 +112,7 @@ else:
         st.error(f"⚠️ Could not reach backend at {BACKEND_URL}:\n\n{e}")
         st.stop()
     status = data['status']
+    phase_label = record_phase(st.session_state, session_id, status)
 
     st.header(f"Investigation: {data['topic']}")
 
@@ -185,8 +190,10 @@ else:
                     except requests.exceptions.RequestException as e:
                         st.error(f"⚠️ Could not reach backend for PDF export:\n\n{e}")
 
-    # Live Logging & Document Stream
-    log_file = "output/crew_execution.log"
+    if status not in ("completed", "failed"):
+        st.caption(phase_label)
+    elif status == "failed":
+        st.error(phase_label)
 
     if status == "completed":
         # Integrity dashboard (2B): deterministic metrics computed by the backend from final_report
@@ -211,7 +218,7 @@ else:
             with m4:
                 st.metric("Body Word Count", f"{metrics.get('body_word_count', 0)} words")
             st.write("---")
-        with st.expander("Semantic Claim Verification", expanded=status == "completed" and state != "completed"):
+        with st.expander(verification_label(review), expanded=False):
             if state == "completed":
                 st.success("Review completed")
             elif state == "needs_review":
@@ -227,8 +234,6 @@ else:
             if status == "completed":
                 metadata = {key: review.get(key) for key in ("score", "finding_count", "diagnostics")}
                 metadata["review_status"] = state
-                if metadata["diagnostics"]:
-                    st.json(metadata["diagnostics"])
                 st.download_button("Download review metadata", json.dumps(metadata, indent=2),
                                    file_name=f"session_{session_id}_review.json", mime="application/json")
             for i, claim in enumerate(review.get("flagged_claims", []), 1):
@@ -238,13 +243,9 @@ else:
                     st.text(claim["sentence"])
                     st.text(claim["issue"])
                     st.text(claim["evidence_excerpt"])
-        with st.expander("📝 Execution Logs", expanded=False):
-            if os.path.exists(log_file):
-                with open(log_file, "r", encoding="utf-8", errors="replace") as f:
-                    logs = f.read()
-                st.code(logs[-3000:], language="text")
-            else:
-                st.write("No logs available.")
+            if metadata["diagnostics"]:
+                with st.expander("Technical Diagnostics JSON", expanded=False):
+                    st.json(metadata["diagnostics"])
         if status == "completed":
             # Render from the API final_report (source of truth), not a local file path.
             report_content = data.get("final_report") or ""
@@ -261,24 +262,14 @@ else:
                     st.markdown(clean_streamed)
                 else:
                     st.error("⚠️ Report content is missing. Please reload or re-run the investigation.")
-    else:
-        col1, col2 = st.columns([1, 2.2])
-        with col1:
-            with st.expander("📝 Live Execution Logs", expanded=True):
-                if os.path.exists(log_file):
-                    with open(log_file, "r", encoding="utf-8", errors="replace") as f:
-                        logs = f.read()
-                    st.code(logs[-3000:], language="text")
-                else:
-                    st.write("Awaiting logs...")
-        with col2:
-            with st.expander("⚡ Live Document Stream", expanded=True):
-                if os.path.exists(output_path):
-                    with open(output_path, "r", encoding="utf-8", errors="replace") as f:
-                        streamed_content = f.read()
-                    st.markdown(streamed_content)
-                else:
-                    st.info("Document drafting stream will appear here once the Writer agent begins synthesis...")
+    elif status == "writing":
+        with st.expander("Live Document Stream", expanded=True):
+            if os.path.exists(output_path):
+                with open(output_path, "r", encoding="utf-8", errors="replace") as f:
+                    streamed_content = f.read()
+                st.markdown(streamed_content)
+            else:
+                st.info("The draft will appear here when writing begins.")
 
     if status == "awaiting_approval":
         st.warning("⚖️ **Action Required**: Approve sources.")
@@ -337,6 +328,10 @@ else:
                 if st.button("🔄 Reload / Search Different Sources", use_container_width=True):
                     requests.post(f"{BACKEND_URL}/sessions/{session_id}/reload", timeout=10)
                     st.rerun()
-    elif status not in ("completed", "failed"):
+    with st.expander("Execution Logs", expanded=False):
+        st.caption(f"Session {session_id} status events observed in this view.")
+        st.code("\n".join(st.session_state.execution_events), language="text")
+
+    if status not in ("completed", "failed", "awaiting_approval"):
         time.sleep(5)
         st.rerun()
