@@ -21,6 +21,7 @@ from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit
 from .bibliography import (
     arxiv_identifier, arxiv_metadata, citation_metadata, crossref_metadata, display_title,
     linked_metadata, source_doi, publication_year, crossref_title_metadata,
+    pubmed_identifier, pubmed_summary_metadata, pdf_creation_date,
 )
 from .sentences import split_sentences
 from crewai.tools import tool
@@ -132,7 +133,8 @@ def authority_rank(url: str, title: str = "") -> int:
             or (not matches_domain(host, INSTITUTIONAL_DOMAINS)
                 and re.search(r"/[a-z]{2}-[a-z]{2}/[^?#]*(?:statistics|stats)\b", parsed.path, re.I))):
         return 4
-    if host.endswith((".edu", ".ac.uk")) and re.search(r"/blogs?(?:/|$)", parsed.path, re.I):
+    if host.endswith((".edu", ".ac.uk")) and (re.search(r"/(?:blogs?|news|bcnews|stories|press)(?:/|$)", parsed.path, re.I)
+                                            or re.match(r"(?:news|press|stories)\.", host, re.I)):
         return 2
     if matches_domain(host, {"academia.edu", "researchgate.net", "thewrap.com", "variety.com",
                              "mashable.com", "businessinsider.com"}):
@@ -171,7 +173,88 @@ _FOOTER = re.compile(
 )
 
 
-def _trim_primary_abstract(abstract: str, budget: int) -> str:
+
+def topic_pillars(topic: str) -> list[str]:
+    if ":" not in topic:
+        return []
+    parts = [re.sub(r"^and\s+", "", part.strip(), flags=re.I).strip(" .")
+             for part in re.split(r",|;|\s+and\s+", topic.split(":", 1)[1])]
+    parts = list(dict.fromkeys(part for part in parts if len(part) >= 3))
+    return parts[:4] if len(parts) >= 2 else []
+
+
+_OUTCOME_TERMS = {
+    "retention": r"\b(?:retention|turnover|departures?|resignations?|attrition|quits?|staff leaving|employees? leaving)\b",
+    "cost": r"\b(?:costs?|prices?|capex|opex|lcoe|lcos)\b|\$\s*/\s*kwh",
+    "productivity": r"\b(?:productivity|throughput|output|delivery|sales per employee)\b",
+    "burnout": r"\b(?:burnout|emotional exhaustion)\b",
+}
+_COHORT = re.compile(r"(?i)\bN\s*=\s*[\d,]+|\b[\d,]+\s+(?:patients|participants|subjects|workers|employees|samples)\b")
+
+
+def pillar_matches(pillar: str, text: str) -> bool:
+    for concept, pattern in _OUTCOME_TERMS.items():
+        if re.search(pattern, pillar, re.I):
+            if concept == "retention" and re.search(
+                    r"(?i)retention of (?:the )?(?:policy|model|schedule)|policy continuation", text):
+                if not re.search(r"(?i)turnover|departures?|resignations?|attrition|quits?", text):
+                    return False
+            return bool(re.search(pattern, text, re.I))
+    terms = {word.casefold().removesuffix("s") for word in re.findall(r"\w+", pillar)
+             if len(word) > 2 and word.casefold() not in {"the", "and", "for", "with"}}
+    words = {word.casefold().removesuffix("s") for word in re.findall(r"\w+", text)}
+    return bool(terms) and len(terms & words) >= max(1, (len(terms) * 2 + 2) // 3)
+
+
+
+def _numeric_outcome(text: str) -> bool:
+    """A requested endpoint must carry a quantity, not just a date or citation ID."""
+    if _COHORT.search(text):
+        return True
+    text = re.sub(r"\[\d+(?:\s*,\s*\d+)*\]", "", text)
+    text = re.sub(r"\b(?:19|20)\d{2}[-/]\d{1,2}[-/]\d{1,2}\b", "", text)
+    month = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    text = re.sub(rf"\b(?:\d{{1,2}}\s+{month}|{month}\s+\d{{1,2}}),?\s+(?:19|20)\d{{2}}\b",
+                  "", text, flags=re.I)
+    text = re.sub(r"\b(?:19|20)\d{2}\b(?!\s*%)", "", text)
+    return bool(re.search(r"\d", text))
+
+
+def _select_evidence(scored: list[tuple], topic: str, budget: int, *, methods: bool = False) -> list[tuple]:
+    """Reserve requested numeric endpoints before filling with repeated high-scoring facts."""
+    pillars = topic_pillars(topic) or ([topic] if topic else [])
+    ranked = sorted(scored, key=lambda item: (
+        -(item[0] + 60 * bool(_numeric_outcome(item[2]) and any(pillar_matches(p, item[2]) for p in pillars))),
+        item[1]))
+    selected, seen = [], set()
+    remaining = budget
+
+    def choose(item):
+        nonlocal remaining
+        _, index, sentence = item
+        if sentence in seen or len(sentence) + 7 > remaining:
+            return False
+        seen.add(sentence)
+        selected.append((index, sentence))
+        remaining -= len(sentence) + 7
+        return True
+
+    for pillar in pillars:
+        if any(pillar_matches(pillar, sentence) for _, sentence in selected):
+            continue
+        for item in ranked:
+            if _numeric_outcome(item[2]) and pillar_matches(pillar, item[2]) and choose(item):
+                break
+    if methods and not any(_COHORT.search(sentence) for _, sentence in selected):
+        for item in ranked:
+            if _COHORT.search(item[2]) and choose(item):
+                break
+    for item in ranked:
+        if item[0] >= 3:
+            choose(item)
+    return sorted(selected)
+
+def _trim_primary_abstract(abstract: str, budget: int, topic: str = "") -> str:
     """Keep complete methods/results sentences, restoring their source order."""
     structured = re.sub(
         r"(?i)\b(Background|Objectives?|Methods?|Materials and Methods|Results?|Findings|Conclusions?)\s*:[ \t]*",
@@ -183,7 +266,7 @@ def _trim_primary_abstract(abstract: str, budget: int) -> str:
         if label:
             section = label[1].lower()
         for sentence in split_sentences(line.strip()):
-            score = 0
+            score = 3
             if section.startswith(("result", "finding")):
                 score += 30
             if section.startswith(("method", "materials")):
@@ -199,15 +282,7 @@ def _trim_primary_abstract(abstract: str, budget: int) -> str:
             if re.search(r"(?i)\b(?:found|revealed|showed|results?|outcomes?)\b", sentence):
                 score += 12
             candidates.append((score, len(candidates), sentence))
-    selected = []
-    seen = set()
-    remaining = budget
-    for score, index, sentence in sorted(candidates, key=lambda row: (-row[0], row[1])):
-        if sentence in seen or len(sentence) + 7 > remaining:
-            continue
-        selected.append((index, sentence))
-        seen.add(sentence)
-        remaining -= len(sentence) + 7
+    selected = _select_evidence(candidates, topic, budget, methods=True)
     if not selected:
         # A pathological single run-on abstract cannot fit; preserve a whole clause
         # if possible, otherwise mark the word-boundary truncation explicitly.
@@ -224,22 +299,22 @@ def _trim_primary_abstract(abstract: str, budget: int) -> str:
     return result
 
 
-def grounded_excerpt(summary: str, snippet: str, year: str | None) -> str:
+def grounded_excerpt(summary: str, snippet: str, year: str | None, topic: str = "") -> str:
     """Keep study results ahead of secondary mentions within one approved snapshot."""
     limit = WRITER_SNIPPET_CHARS
     snippet = clean_snippet(snippet)
     if not isinstance(summary, str) or not summary.strip():
-        return extract_key_sentences(snippet, "", max_chars=limit)
+        return extract_key_sentences(snippet, topic, max_chars=limit)
     plain = BeautifulSoup(summary, "html.parser").get_text(" ", strip=True) if "<" in summary else summary
     abstract = " ".join(clean_snippet(plain).split())
     abstract = re.sub(r"(?i)^abstract\b[\s:.-]*", "", abstract)
     abstract = re.split(r"(?i)\b(?:related work|references)\s*:", abstract, maxsplit=1)[0].strip()
     if not abstract:
-        return extract_key_sentences(snippet, "", max_chars=limit)
+        return extract_key_sentences(snippet, topic, max_chars=limit)
     label = f"[Primary Abstract | Year: {year or 'unknown'}] "
     budget = limit - len(label)
     if len(abstract) > budget:
-        abstract = _trim_primary_abstract(abstract, budget)
+        abstract = _trim_primary_abstract(abstract, budget, topic)
     primary = label + abstract
     if snippet and snippet not in abstract and len(primary) + 45 < limit:
         primary += "\n[Search excerpt] " + snippet
@@ -286,6 +361,15 @@ def publication_ids(url: str, snippet: str) -> set[str]:
     return ids
 
 
+
+def invalid_display_title(value: str) -> bool:
+    value = value.strip()
+    hostname = re.fullmatch(r"(?:https?://)?(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?/?", value, re.I)
+    address = re.search(r"(?i)\b(?:the honorable|chairman|chairwoman|chairperson|office building)\b"
+                        r"|\b[A-Z]{2}\s+\d{5}(?:-\d{4})?\b", value)
+    return bool(hostname or address)
+
+
 def clean_title(title: str, url: str, snippet: str = "") -> str:
     """Prefer descriptive metadata, then evidence headings, sentences and URL slugs."""
 
@@ -312,7 +396,7 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
 
     def body_fragment(value: str) -> bool:
         # PDF text layers can retain multiple discretionary breaks in a single sentence.
-        return bool(generic.match(value.strip("#* ")) or noise.search(value) or re.search(
+        return bool(invalid_display_title(value) or generic.match(value.strip("#* ")) or noise.search(value) or re.search(
             r"\b(?:is|are|was|were|in|of|for|the|to|with|and|on|including|fostering|promoting|enabling|supporting|building|through|among)$",
             value.rstrip(" .,:;"), re.I) or len(re.findall(r"\b[a-z]{2,}-[a-z]{3,}\b", value)) >= 2
                     and re.search(r"\b(?:this (?:study|paper|research)|as follows|we (?:will|propose))\b", value, re.I))
@@ -322,6 +406,7 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
         return title
 
     def readable(value):
+        value = re.sub(r"(?i)^\s*(?:RE|Subject)\s*:\s*", "", value)
         words = re.sub(r"[*#_]+", " ", value).split()
         return " ".join(words[:26]).rstrip(" ,:;.")
 
@@ -359,7 +444,7 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
                 and not generic.match(words) and not words.isdigit()):
             return " ".join(w.upper() if w.lower() in {"ai", "gpu", "us"} else w.capitalize()
                             for w in words.split()[:12])
-    return parsed.hostname or ("Verified Source" if url else "")
+    return "Verified Source" if url else ""
 
 
 def _without_recommendations(text: str) -> str:
@@ -415,16 +500,9 @@ def extract_key_sentences(text: str, query: str, max_chars: int = WRITER_SNIPPET
                 sentence = f"{heading}: {sentence}"
         scored.append((score, index, sentence))
 
-    kept = []
-    seen = set()
-    remaining = max_chars
-    for score, index, sentence in sorted(scored, key=lambda item: -item[0]):
-        if score < 3 or len(sentence) > remaining or sentence in seen:
-            continue
-        seen.add(sentence)
-        kept.append((index, sentence))
-        remaining -= len(sentence) + 1
-    return " ".join(s for _, s in sorted(kept)) if kept else text[:max_chars]
+    kept = _select_evidence(scored, query, max_chars)
+    return " ".join(sentence for _, sentence in kept) if kept else text[:max_chars]
+
 
 
 # URLs/domains excluded by a Reload Sources action so re-runs return different sites
@@ -556,7 +634,22 @@ def first_page_metadata(data: bytes) -> dict:
     except Exception:
         # Do not log parser exceptions containing document text.
         return {}
-    return pdf_heading_metadata(lines, sizes)
+    metadata = pdf_heading_metadata(lines, sizes)
+    try:
+        from pdfminer.pdfparser import PDFParser
+        from pdfminer.pdfdocument import PDFDocument
+        from pdfminer.utils import decode_text
+        document = PDFDocument(PDFParser(BytesIO(data)))
+        for info in document.info:
+            raw = info.get("CreationDate")
+            value = decode_text(raw) if isinstance(raw, bytes) else str(raw or "")
+            created = pdf_creation_date(value)
+            if created:
+                metadata["pdf_creation_date"] = created
+                break
+    except Exception:
+        pass  # PDF metadata failure must not erase a successfully read heading.
+    return metadata
 
 
 def pdf_heading_metadata(lines: list[str], sizes: list[float] | None = None) -> dict:
@@ -564,6 +657,16 @@ def pdf_heading_metadata(lines: list[str], sizes: list[float] | None = None) -> 
     match = re.search(r"(?ims)^\s*abstract\b[\s.:\u2014-]*(.+?)(?=\n\s*(?:key\s*words?|index terms|"
                       r"(?:1\.?|I\.?)?\s*introduction|related work|references)\b|\Z)", "\n".join(lines))
     tags = {"abstract": match[1].strip()} if match else {}
+    subject = next((re.sub(r"(?i)^\s*(?:RE|Subject)\s*:\s*", "", line).strip()
+                    for line in lines[:40] if re.match(r"(?i)^\s*(?:RE|Subject)\s*:", line)), None)
+    if subject and not invalid_display_title(subject):
+        tags["title"] = subject
+    agency = re.search(r"\b((?:[A-Z][A-Za-z.]*\s+){1,4}Department of [A-Z][A-Za-z &-]+?)"
+                       r"(?=\s*\(|\s+(?:is|has|presents|submits|transmits)\b|[.,]|$)",
+                       " ".join(lines[:60]))
+    if agency:
+        tags["institution"] = re.sub(r"^The\s+", "", agency[1]).strip()
+
     dangling = re.compile(r"(?i)\b(?:is|are|was|were|of|in|for|to|with|and|the|on)$|:$")
     for index, line in enumerate(lines[:40]):
         line = display_title(line.strip())
@@ -608,6 +711,10 @@ def pdf_heading_metadata(lines: list[str], sizes: list[float] | None = None) -> 
             heading = clean_title(line, "")
             if heading:
                 tags["title"] = heading
+    if tags.get("title") and re.search(r"(?i)\breport\b", tags["title"]):
+        years = set(re.findall(r"\b(?:19|20)\d{2}\b", tags["title"]))
+        if len(years) == 1:
+            tags.update(document_year=years.pop(), year_provenance="document_title")
     return citation_metadata({**tags, "citation_title": tags.get("title")})
 
 
@@ -633,6 +740,26 @@ async def _lookup(session, doi: str | None, arxiv: str | None) -> dict:
             if doi:
                 return crossref_metadata(json.loads(data), doi)
             return arxiv_metadata(data, arxiv)
+    except (aiohttp.ClientError, OSError, ValueError, TypeError, KeyError, AttributeError,
+            IndexError, RecursionError):
+        return {}
+
+
+async def _lookup_pubmed(session, pmid: str) -> dict:
+    """Query a fixed NCBI endpoint with only the validated publication identifier."""
+    if not re.fullmatch(r"[1-9]\d{0,9}", pmid):
+        return {}
+    url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&id=" + pmid + "&retmode=json"
+    try:
+        async with session.request("GET", url, allow_redirects=False,
+                                   headers={"Accept": "application/json"}) as response:
+            if response.status != 200:
+                return {}
+            try:
+                await response.content.readexactly(256 * 1024)
+                return {}
+            except asyncio.IncompleteReadError as exc:
+                return pubmed_summary_metadata(json.loads(exc.partial), pmid)
     except (aiohttp.ClientError, OSError, ValueError, TypeError, KeyError, AttributeError,
             IndexError, RecursionError):
         return {}
@@ -726,7 +853,7 @@ async def _probe(session, url: str) -> tuple[str, dict]:
     return "unreachable_transient", {}
 
 
-async def check_candidates(candidates: list[dict], audit: dict | None = None) -> list[dict]:
+async def check_candidates(candidates: list[dict], audit: dict | None = None, *, topic: str = "") -> list[dict]:
     """Probe in parallel before the domain/DOI cap, preserving ranking order for refill."""
     if audit is not None:
         audit.update(checked=len(candidates), dropped_dead=0, backfilled=0, outage_skipped=0,
@@ -769,6 +896,24 @@ async def check_candidates(candidates: list[dict], audit: dict | None = None) ->
         if status == "dead":
             return None
         metadata = {**citation_metadata(item), **(item.get("citation_metadata") or {}), **tags}
+        host = (urlsplit(item["url"]).hostname or "").lower()
+        government = matches_domain(host, {"gov", "gov.uk", "gov.in", "gov.au"})
+        if government:
+            if metadata.get("document_year"):
+                metadata.update(publication_year=metadata["document_year"], year_provenance="document_title")
+            elif metadata.get("pdf_creation_date") and not publication_year({**item, **metadata}):
+                metadata.update(publication_year=metadata["pdf_creation_date"][:4], year_provenance="pdf_creation_date")
+            if (metadata.get("institution") and not metadata.get("journal")
+                    and metadata.get("type") not in {"article", "journal-article", "proceedings-article"}):
+                metadata["type"] = "report"
+        pmid = pubmed_identifier(item)
+        if pmid:
+            async with slots:
+                try:
+                    entry = await asyncio.wait_for(_lookup_pubmed(session, pmid), timeout=3)
+                except asyncio.TimeoutError:
+                    entry = {}
+            metadata.update({k: v for k, v in entry.items() if v})
         record = {**item, **metadata}
         record["snippet"] = clean_snippet(record.get("snippet"))
         doi = source_doi(record)
@@ -790,7 +935,7 @@ async def check_candidates(candidates: list[dict], audit: dict | None = None) ->
         host = (urlsplit(item["url"]).hostname or "").lower()
         pdf = urlsplit(item["url"]).path.lower().endswith(".pdf")
         institutional = matches_domain(host, {"edu", "ac.uk", "gov", "gov.in", "edu.au"})
-        if (pdf and (institutional or len(title.split()) >= 5)
+        if ((pdf and (institutional or len(title.split()) >= 5) or pmid)
                 and len(title.split()) >= 3
                 and (not publication_year({**record, **metadata}) or not metadata.get("doi"))):
             async with slots:
@@ -804,7 +949,7 @@ async def check_candidates(candidates: list[dict], audit: dict | None = None) ->
                     metadata.update({k: v for k, v in registered.items() if v})
         summary = metadata.pop("abstract", "")
         year = publication_year({**record, **metadata})
-        item["snippet"] = grounded_excerpt(summary, record["snippet"], year)
+        item["snippet"] = grounded_excerpt(summary, record["snippet"], year, topic or item.get("query") or "")
         if arxiv:
             item["publication_ids"] = set(item.get("publication_ids", ())) | {f"arxiv:{arxiv}"}
         suggested = metadata.pop("title", "")
@@ -824,7 +969,21 @@ async def check_candidates(candidates: list[dict], audit: dict | None = None) ->
     return [row for row in checked if row is not None]
 
 
-def search_tavily_results(query: str, *, last_resort: bool = False, include_domains: tuple[str, ...] | None = None) -> list[dict[str, str]]:
+
+_research_topic: ContextVar[str] = ContextVar("research_topic", default="")
+
+
+@contextmanager
+def research_topic(topic: str):
+    """Keep the full research scope available to search tools across worker threads."""
+    token = _research_topic.set(topic)
+    try:
+        yield
+    finally:
+        _research_topic.reset(token)
+
+
+def search_tavily_results(query: str, *, last_resort: bool = False, include_domains: tuple[str, ...] | None = None, topic: str = "") -> list[dict[str, str]]:
     """Return structured results so ranking sees every URL before tool truncation."""
     api_key = os.getenv("TAVILY_API_KEY")
     if not api_key:
@@ -873,7 +1032,7 @@ def search_tavily_results(query: str, *, last_resort: bool = False, include_doma
             continue
         title = str(item.get("title") or "Verified Source").strip()
         content = str(item.get("content") or "")
-        snippet = extract_key_sentences(content, query, max_chars=WRITER_SNIPPET_CHARS)
+        snippet = extract_key_sentences(content, topic or _research_topic.get() or query, max_chars=WRITER_SNIPPET_CHARS)
         VERIFIED_SEARCH_URLS.add(source_url)
         # Capture identifiers and headings before result scoring drops metadata.
         meta = {"title": clean_title(title, source_url, content), "snippet": snippet,

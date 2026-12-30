@@ -80,6 +80,60 @@ def arxiv_identifier(source: dict) -> str | None:
     return match[1] if match else None
 
 
+
+def pubmed_identifier(source: dict) -> str | None:
+    parsed = urlsplit(source.get("url") or "")
+    if parsed.hostname not in {"pubmed.ncbi.nlm.nih.gov", "www.pubmed.ncbi.nlm.nih.gov"}:
+        return None
+    match = re.fullmatch(r"/([1-9]\d{0,9})/?", parsed.path)
+    return match[1] if match else None
+
+
+def pubmed_summary_metadata(data: dict, pmid: str) -> dict:
+    """Read the requested PMID only; do not substitute another article or infer authors."""
+    result = data.get("result")
+    if not isinstance(result, dict) or pmid not in result.get("uids", []):
+        return {}
+    record = result.get(pmid)
+    if not isinstance(record, dict) or str(record.get("uid")) != pmid or record.get("error"):
+        return {}
+    authors = []
+    for author in record.get("authors") or []:
+        if isinstance(author, dict) and isinstance(author.get("name"), str):
+            name = author["name"].strip()
+            initials = re.fullmatch(r"(.+?) ([A-Z]{1,6})", name)
+            authors.append(f"{initials[1]}, {initials[2]}" if initials else name)
+    doi = next((item.get("value") for item in record.get("articleids") or []
+                if isinstance(item, dict) and item.get("idtype") == "doi"), None)
+    fields = citation_metadata({
+        "citation_title": record.get("title"), "citation_author": authors,
+        "citation_journal_title": record.get("fulljournalname") or record.get("source"),
+        "citation_publication_date": record.get("epubdate") or record.get("pubdate"),
+        "citation_doi": doi, "type": "article",
+    })
+    if fields.get("title"):
+        fields["pmid"] = pmid
+        return fields
+    return {}
+
+
+def pdf_creation_date(value: str) -> str | None:
+    """PDF creation dates are provenance, not automatically publication dates."""
+    if re.fullmatch(r"(?:19|20)\d{2}-\d{2}-\d{2}", value):
+        try:
+            return date.fromisoformat(value).isoformat()
+        except ValueError:
+            return None
+    match = re.match(r"^(?:D:)?((?:19|20)\d{2})(\d{2})?(\d{2})?", value)
+    if not match:
+        return None
+    year, month, day = match.groups()
+    try:
+        return date(int(year), int(month), int(day)).isoformat() if month and day else year
+    except ValueError:
+        return None
+
+
 def lead_author(source: dict) -> str:
     """Short attribution for the evidence blocks, independent of BibTeX formatting."""
     author = source.get("author") or (source.get("citation_metadata") or {}).get("author") or ""
@@ -88,7 +142,7 @@ def lead_author(source: dict) -> str:
 
 def publication_year(source: dict) -> str | None:
     year = r"((?:19|20)\d{2})"
-    for key in ("publication_year", "year", "published_date", "publication_date", "datePublished"):
+    for key in ("document_year", "publication_year", "year", "published_date", "publication_date", "datePublished"):
         match = re.search(r"(?<!\d)" + year + r"(?!\d)", str(source.get(key) or ""))
         if match:
             return match[1]
@@ -172,6 +226,18 @@ def citation_metadata(record: dict) -> dict:
             if names:
                 values[key] = " and ".join(dict.fromkeys(names)) if key == "author" else names[0]
                 break
+    for key in ("document_year", "publication_year"):
+        raw = str(record.get(key) or "")
+        if re.fullmatch(r"(?:19|20)\d{2}", raw):
+            values[key] = raw
+    if record.get("pdf_creation_date"):
+        parsed = pdf_creation_date(str(record["pdf_creation_date"]))
+        if parsed:
+            values["pdf_creation_date"] = parsed
+    if record.get("year_provenance") in {"document_title", "pdf_creation_date", "explicit_document_date"}:
+        values["year_provenance"] = record["year_provenance"]
+    if re.fullmatch(r"[1-9]\d{0,9}", str(record.get("pmid") or "")):
+        values["pmid"] = str(record["pmid"])
     if "arxiv_id" in values:
         identifier = arxiv_identifier({"arxiv_id": values.pop("arxiv_id")})
         if identifier:

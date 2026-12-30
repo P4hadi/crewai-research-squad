@@ -136,7 +136,7 @@ def test_pillar_backfill_uses_org_and_int_institutions(monkeypatch):
                                    ("gamma", "Storage sizing")]]
     added = {"url": "https://iea.org/report/batteries", "title": "Historical Battery Cost Declines",
              "snippet": "Cost declines from 2010 to 2023.", "link_status": "ok"}
-    async def checked(rows, audit):
+    async def checked(rows, audit, **kwargs):
         audit.update(checked=len(rows), ok=len(rows))
         return rows
     calls = Mock(return_value=[added])
@@ -306,7 +306,7 @@ def test_backfilled_pillar_survives_full_pool(monkeypatch):
              "snippet": "Efficiency", "link_status": "ok"} for i in range(10)]
     extra = {"url": "https://iea.org/report", "title": "Historical Cost Declines", "snippet": "Cost declines",
              "link_status": "ok"}
-    async def checked(candidates, audit):
+    async def checked(candidates, audit, **kwargs):
         audit.update(checked=len(candidates), ok=len(candidates))
         return candidates
     monkeypatch.setattr(main, "check_candidates", checked)
