@@ -66,7 +66,7 @@ def test_bad_request_metadata_and_redaction(monkeypatch, caplog):
     monkeypatch.setattr(verifier.litellm, "completion", complete)
     draft = "private draft spent $10 million [1]."
     body, review = verifier.verify_and_repair(draft, [{"url": "https://example.org", "snippet": "Approved $10 million."}])
-    assert body == draft and complete.call_count == 1
+    assert body == draft and complete.call_count == 2
     assert review["review_status"] == "needs_review"
     assert review["flagged_claims"][0]["check_type"] == "status"
     diagnostics = review["diagnostics"]
@@ -183,7 +183,8 @@ def test_verifier_recovers_once_from_recognized_bad_request(monkeypatch, caplog,
     complete, review = run_mock_review(monkeypatch, [rejection(code), reply])
     assert review["review_status"] == "completed"
     first, second = [c.kwargs for c in complete.call_args_list]
-    assert first["model"] == "groq/openai/gpt-oss-20b" and second["model"] == "gemini/test-lite"
+    assert first["model"] == "groq/openai/gpt-oss-20b"
+    assert second["model"] == (first["model"] if code == "json_validate_failed" else "gemini/test-lite")
     assert (len(second["messages"][1]["content"]) < len(first["messages"][1]["content"])) == (code == "context_length_exceeded")
     failure, = review["diagnostics"]["failed_attempts"]
     assert failure["model"] == first["model"] and failure["error_subtype"] == code
@@ -203,10 +204,11 @@ def test_terminal_rejections_are_redacted(monkeypatch, caplog, status, code):
 
 
 def test_one_fallback_with_two_configured_models(monkeypatch):
-    complete, review = run_mock_review(monkeypatch, [rejection("json_validate_failed"), rejection("rate_limit_exceeded", 429)], "gemini/test-lite")
-    assert complete.call_count == 2 and review["review_status"] == "review_unavailable"
+    complete, review = run_mock_review(monkeypatch, [rejection("json_validate_failed"), rejection("rate_limit_exceeded", 429),
+                                                      rejection("rate_limit_exceeded", 429)], "gemini/test-lite")
+    assert complete.call_count == 3 and review["review_status"] == "review_unavailable"
     assert [f["error_subtype"] for f in review["diagnostics"]["failed_attempts"]] == [
-        "json_validate_failed", "rate_limit_exceeded"]
+        "json_validate_failed", "rate_limit_exceeded", "rate_limit_exceeded"]
 
 
 def test_wrapped_provider_code_preserves_terminal_http_status():
@@ -260,12 +262,13 @@ def test_normalized_fallback_review(monkeypatch, content, score, state):
     ('{"score":9,"material_errors":[],"Confidential paper":"Sensitive excerpt"}', "unexpected_field"),
     ('{"score":10,"material_errors":[]} {"score":0}', "malformed_json"),
 ])
-def test_unavailable_after_two_rejections(monkeypatch, caplog, content, category):
+def test_unavailable_after_plain_and_fallback_rejections(monkeypatch, caplog, content, category):
     complete, result = run_mock_review(monkeypatch, [
-        rejection("json_validate_failed"), model_reply(content)], "gemini/test-lite")
-    assert complete.call_count == 2
+        rejection("json_validate_failed"), model_reply(content), model_reply(content)], "gemini/test-lite")
+    assert complete.call_count == 3
     assert result["score"] is None and result["review_status"] == "review_unavailable"
-    first, second = result["diagnostics"]["failed_attempts"]
+    first, plain, second = result["diagnostics"]["failed_attempts"]
+    assert plain["response_mode"] == "plain_json" and plain["validation_category"] == category
     assert first["provider"] == "groq" and first["error_subtype"] == "json_validate_failed"
     assert second["model"] == "gemini/test-lite"
     assert second["error_subtype"] == second["validation_category"] == category
@@ -276,13 +279,13 @@ def test_unavailable_after_two_rejections(monkeypatch, caplog, content, category
 
 def test_final_model_can_recover_after_local_validation_failure(monkeypatch):
     complete, result = run_mock_review(monkeypatch, [
-        rejection("json_validate_failed"), model_reply('{"score":8}'),
+        rejection("json_validate_failed"), model_reply('{"score":8}'), model_reply('{"score":8}'),
         model_reply('{"score":9.3,"material_errors":[]}')])
     assert result["review_status"] == "completed" and result["score"] == 9.3
     assert [c.kwargs["model"] for c in complete.call_args_list] == [
-        "groq/openai/gpt-oss-20b", "gemini/test-lite", "groq/third"]
+        "groq/openai/gpt-oss-20b", "groq/openai/gpt-oss-20b", "gemini/test-lite", "groq/third"]
     assert [a["error_subtype"] for a in result["diagnostics"]["failed_attempts"]] == [
-        "json_validate_failed", "missing_field"]
+        "json_validate_failed", "missing_field", "missing_field"]
 
 
 def test_verifier_stops_after_two_switches(monkeypatch):

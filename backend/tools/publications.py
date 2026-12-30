@@ -4,7 +4,8 @@ import re
 from difflib import SequenceMatcher
 from urllib.parse import urlsplit
 
-from .search_tools import MAX_SOURCES, MIN_SOURCES, blocked_url, rejected_pages
+from .search_tools import (MAX_SOURCES, MIN_SOURCES, blocked_url, rejected_pages,
+                           off_domain_source, source_outcome_score)
 from .search_tools import authority_rank, clean_snippet, clean_title, publication_ids, registrable_domain, weak_empirical_source
 
 
@@ -50,7 +51,8 @@ def curate(candidates: list[dict], limit: int, topic: str = "") -> list[dict]:
             selected.append((source, key, quality))
 
     def priority(item):
-        return item.get("link_status") != "ok", authority_rank(item["url"], item["title"])
+        return (item.get("link_status") != "ok", off_domain_source(item, topic),
+                -source_outcome_score(item, topic), authority_rank(item["url"], item["title"]))
 
     distinct = {}
     for source, _, _ in selected:
@@ -61,7 +63,8 @@ def curate(candidates: list[dict], limit: int, topic: str = "") -> list[dict]:
     ranked = list(distinct.values())
     # A failed probe cannot satisfy the healthy institutional minimum.
     strong = sorted((row for row in ranked if row.get("link_status", "ok") == "ok"
-                     and authority_rank(row["url"], row.get("title")) <= 2), key=priority)
+                     and authority_rank(row["url"], row.get("title")) <= 2
+                     and not off_domain_source(row, topic)), key=priority)
     # Reachable secondary sources beat transient mirrors when covering a shortfall.
     primary_urls = {row["url"] for row in strong}
     secondary = sorted((row for row in ranked if row["url"] not in primary_urls), key=priority)

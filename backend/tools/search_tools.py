@@ -143,7 +143,8 @@ def authority_rank(url: str, title: str = "") -> int:
             or re.match(r"^\s*\d{2,}\+?\s+.{0,70}\bstatistics\b", title or "", re.I)):
         return 3
     if matches_domain(host, INSTITUTIONAL_DOMAINS):
-        return 2 if is_presentation(url, title) else 1
+        educational = re.search(r"/(?:discovering-geology|education|explainer|learn|basics)(?:/|$)|/what-is-", parsed.path, re.I)
+        return 2 if is_presentation(url, title) or educational else 1
     if host == "axi.lims.ac.uk" and parsed.path.startswith("/paper/"):
         return 1
     if ("/article/" in parsed.path
@@ -205,6 +206,47 @@ def pillar_matches(pillar: str, text: str) -> bool:
     words = {word.casefold().removesuffix("s") for word in re.findall(r"\w+", text)}
     return bool(terms) and len(terms & words) >= max(1, (len(terms) * 2 + 2) // 3)
 
+
+
+def off_domain_source(source: dict, topic: str) -> bool:
+    """Reject an explicit sector mismatch, not merely an unfamiliar hostname."""
+    industrial = r"heavy industr|steel|cement|refiner|industrial (?:carbon|capture|manufactur)"
+    if not re.search(industrial, topic, re.I):
+        return False
+    text = (source.get("title") or "") + " " + (source.get("snippet") or "")
+    return bool(re.search(r"\b(?:aviation|airports?|aircraft)\b", text, re.I)
+                and not re.search(industrial + r"|\b(?:kilns?|blast furnaces?|ammonia|gas processing)\b", text, re.I))
+
+
+def pillar_outcome_supported(pillar: str, source: dict, topic: str = "") -> bool:
+    if off_domain_source(source, topic):
+        return False
+    for sentence in split_sentences(source.get("snippet") or ""):
+        if not _numeric_outcome(sentence):
+            continue
+        if re.search(r"captur.*(?:efficien|rate)|recovery", pillar, re.I):
+            label = re.search(r"(?i)(?:captur(?:e|ed|ing)[ -](?:rate|efficien\w*|fraction)|CO2 recovery|CO\u2082 recovery|removal efficiency)", sentence)
+            if label:
+                result = re.search(r"\d+(?:\.\d+)?\s*(?:%|per\s*cent)", sentence[label.end():label.end()+100], re.I)
+                if result:
+                    bridge = sentence[label.end():label.end()+result.end()]
+                    if not re.search(r"(?i)account|contribut|methane|purity|feedstock|impurit|SO2|emission share", bridge):
+                        return True
+            if re.search(r"(?i)captur(?:e[sd]?|ing)\s+(?:up to |about |over |at least )?\d+(?:\.\d+)?\s*(?:%|per\s*cent)", sentence):
+                return True
+            continue
+        if re.search(r"\bcost\w*|price|LCO", pillar, re.I):
+            if (re.search(r"(?i)cost|price|CAPEX|OPEX|LCO", sentence)
+                    and re.search(r"[$\u20ac\u00a3\u20b9]\s*\d|\d[^.;]{0,30}(?:per |/)(?:ton|tonne|kWh|MWh)|\b(?:USD|EUR|INR)\s*\d", sentence, re.I)):
+                return True
+            continue
+        if pillar_matches(pillar, sentence):
+            return True
+    return False
+
+
+def source_outcome_score(source: dict, topic: str) -> int:
+    return sum(pillar_outcome_supported(pillar, source, topic) for pillar in topic_pillars(topic))
 
 
 def _numeric_outcome(text: str) -> bool:
@@ -368,7 +410,8 @@ def invalid_display_title(value: str) -> bool:
     address = re.search(r"(?i)\b(?:the honorable|chairman|chairwoman|chairperson|office building)\b"
                         r"|\b[A-Z]{2}\s+\d{5}(?:-\d{4})?\b", value)
     spaced_banner = re.fullmatch(r"(?:[A-Za-z]\s+){8,}[A-Za-z]", value)
-    return bool(hostname or address or spaced_banner)
+    footnote_fragment = re.search(r"\b[A-Za-z][A-Za-z-]*[.!?]\d{1,3}\b|\bThese data\s*$", value, re.I)
+    return bool(hostname or address or spaced_banner or footnote_fragment)
 
 
 def clean_title(title: str, url: str, snippet: str = "") -> str:
@@ -521,7 +564,8 @@ def clear_verified_sources():
 
 
 # Bound concurrent connections, redirects, total time per URL and bytes per page.
-_PROBE_BYTES = 96 * 1024
+_PROBE_BYTES = 256 * 1024
+_PDF_PROBE_BYTES = 5 * 1024 * 1024
 _PROBE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (compatible; ResearchAssistant/1.0)",
     "Accept": "text/html,application/xhtml+xml,application/pdf;q=0.9,*/*;q=0.5",
@@ -604,6 +648,21 @@ def _page_metadata(data: bytes) -> dict | None:
         if value and not re.search(r"(?i)just a moment|access denied|robot check|captcha|please wait|sign in", value):
             tags["dc.title"] = value
     result = {**structured, **citation_metadata(tags)}
+    published = re.search(r"\bPublished\s+(?:on\s+)?(\d{1,2}\s+[A-Za-z]{3,9}\s+(?:19|20)\d{2})\b", text[:200000], re.I)
+    government = {str(tag.get("name") or "").lower(): tag["content"]
+                  for tag in soup.find_all("meta", content=True) if str(tag.get("name") or "").startswith("govuk:")}
+    if published:
+        result["publication_date"] = published[1]
+        result["year_provenance"] = "explicit_document_date"
+    elif not result.get("publication_date"):
+        first = government.get("govuk:first-published-at")
+        public = government.get("govuk:public-updated-at")
+        # A later publishing-system migration is not the document's first release.
+        if first and (not public or first[:10] <= public[:10]):
+            result["publication_date"] = first
+    if government.get("govuk:primary-publishing-organisation"):
+        result.setdefault("institution", government["govuk:primary-publishing-organisation"])
+        result.setdefault("type", "report")
     academic = (result.get("doi") or result.get("journal") or tags.get("citation_title")
                 or tags.get("citation_author") or result.get("type") == "article")
     if not result.get("abstract"):
@@ -662,6 +721,10 @@ def pdf_heading_metadata(lines: list[str], sizes: list[float] | None = None) -> 
                     for line in lines[:40] if re.match(r"(?i)^\s*(?:RE|Subject)\s*:", line)), None)
     if subject and not invalid_display_title(subject):
         tags["title"] = subject
+    service = next((line.strip() for line in lines[:30]
+                    if re.fullmatch(r"(?:[A-Z][A-Za-z]+[ ]+){1,6}(?:Research Service|Agency)", line.strip())), None)
+    if service:
+        tags["institution"] = service
     agency = re.search(r"\b((?:[A-Z][A-Za-z.]*\s+){1,4}Department of [A-Z][A-Za-z &-]+?)"
                        r"(?=\s*\(|\s+(?:is|has|presents|submits|transmits)\b|[.,]|$)",
                        " ".join(lines[:60]))
@@ -678,11 +741,12 @@ def pdf_heading_metadata(lines: list[str], sizes: list[float] | None = None) -> 
             continue
         if re.match(r"(?i)^(?:issn|volume|copyright|\u00a9|arxiv:|journal of|page \d|https?://)", line):
             continue
-        label = re.match(r"(?i)^(authors?|written by|by|published(?: online)?|institution|publisher)[: ]+\s*(.+)", line)
+        label = re.match(r"(?i)^(authors?|written by|by|published(?: online)?|updated|institution|publisher)[: ]+\s*(.+)", line)
         if label:
             field = label[1].lower()
-            if field.startswith("published"):
+            if field.startswith("published") or field == "updated":
                 tags["publication_date"] = label[2]
+                tags["year_provenance"] = "explicit_document_date"
             elif field in {"institution", "publisher"}:
                 tags[field] = label[2]
             else:
@@ -809,7 +873,7 @@ async def _probe(session, url: str) -> tuple[str, dict]:
             else:
                 _public_address(host)
 
-            limit = 2 * 1024 * 1024 if pdf else _PROBE_BYTES
+            limit = _PDF_PROBE_BYTES if pdf else _PROBE_BYTES
             headers = {} if method == "HEAD" else {"Range": f"bytes=0-{limit - 1}"}
             async with session.request(method, current, allow_redirects=False, headers=headers) as response:
                 status = response.status

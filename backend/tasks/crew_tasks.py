@@ -47,6 +47,16 @@ def strip_prose_footnotes(text: str) -> str:
 
 
 METHODOLOGY_RULES = """
+Every comparison-table Measured outcome must directly answer a requested topic
+pillar (e.g., capture efficiency/rate or cost per tonne), never standalone background
+sector emission shares, feedstock purity, impurity limits or participant counts.
+Preserve per tonne CO2 captured vs per tonne CO2 avoided, currency and price year;
+if a price year is unknown, say so rather than imply current prices. Preserve "some
+commercial systems" rather than "all". Do not extrapolate aviation or another
+sector's modeled economics to heavy industry or to all projects.
+Valid complements may be explicitly derived: 40%-50% captured implies 50%-60%
+remaining. Label calculations as derived; never change their underlying denominator.
+
 Employee retention/turnover concerns workers staying or leaving; employer policy
 continuation concerns organizations retaining a schedule. Never substitute policy
 continuation for a requested worker-retention endpoint. If no worker outcome is

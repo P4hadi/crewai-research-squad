@@ -131,11 +131,11 @@ def test_weak_or_template_sources_rejected_for_empirical_topics(url, snippet):
 
 def test_pillar_backfill_uses_org_and_int_institutions(monkeypatch):
     initial = [{"url": f"https://{name}.edu/study", "title": title,
-                "snippet": title, "link_status": "ok"}
+                "snippet": title + " reached 90%.", "link_status": "ok"}
                for name, title in [("alpha", "Efficiency"), ("beta", "Curtailment reduction"),
                                    ("gamma", "Storage sizing")]]
     added = {"url": "https://iea.org/report/batteries", "title": "Historical Battery Cost Declines",
-             "snippet": "Cost declines from 2010 to 2023.", "link_status": "ok"}
+             "snippet": "Cost declines from $100 to $80 per MWh in 2023.", "link_status": "ok"}
     async def checked(rows, audit, **kwargs):
         audit.update(checked=len(rows), ok=len(rows))
         return rows
@@ -303,8 +303,8 @@ def test_title_lookup_timeout_keeps_snapshot(monkeypatch):
 
 def test_backfilled_pillar_survives_full_pool(monkeypatch):
     rows = [{"url": f"https://institute{i}.edu/paper", "title": f"Efficiency finding {i}",
-             "snippet": "Efficiency", "link_status": "ok"} for i in range(10)]
-    extra = {"url": "https://iea.org/report", "title": "Historical Cost Declines", "snippet": "Cost declines",
+             "snippet": "Efficiency reached 90%.", "link_status": "ok"} for i in range(10)]
+    extra = {"url": "https://iea.org/report", "title": "Historical Cost Declines", "snippet": "Costs declined to $80 per MWh.",
              "link_status": "ok"}
     async def checked(candidates, audit, **kwargs):
         audit.update(checked=len(candidates), ok=len(candidates))

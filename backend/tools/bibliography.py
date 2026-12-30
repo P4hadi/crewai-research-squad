@@ -22,6 +22,7 @@ def _case_word(match):
 
 
 def display_title(title: str) -> str:
+    title = re.sub(r"\s+-\s+(?:GOV\.UK|British Geological Survey)\s*$", "", title, flags=re.I)
     title = re.sub(r"^\s*\[(?:arxiv:\s*)?\d{4}\.\d{4,5}(?:v\d+)?\]\s*", "", title, flags=re.I)
     title = re.sub(r"^Journal of .{3,150}?\s+Volume\s+\d+,?\s+Issue\s+\d+,?\s+(?:19|20)\d{2}\s*[:,-]?\s*",
                    "", title, flags=re.I)
