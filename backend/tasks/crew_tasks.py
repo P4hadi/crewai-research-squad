@@ -58,6 +58,20 @@ Distinguish any association from a dose-response association with larger changes
 both group and individual associations may exist while only individual dose response
 is supported. Non-significance does not prove equivalence or non-inferiority; report
 uncertainty and whether an equivalence/non-inferiority margin was actually tested.
+Preserve exact population and denominator nouns verbatim: clinical-AI trials are
+not LLM applications or trial endpoints. Distinguish general AI evidence from
+LLM-specific evidence. A presentation's general workflow caution is not a measured
+longitudinal finding about the same trial cohort.
+Publication year is not study-conduct or data-collection year: use "published in
+2026" or "a 2026 study", never "conducted in 2026" unless evidence explicitly
+states that data collection occurred then. Include publication year once per
+citing paragraph and table row, not in every sentence.
+Label evidence types explicitly in prose and table Scope and status: preprint,
+presentation, qualitative probe study, retrospective benchmark, narrative review.
+Real clinical notes used in retrospective simulations are not prospective clinical
+workflows. Preserve hedges such as "generally" rather than "consistently" when
+contrary cases exist. Identify error bars (e.g., SD) only when specified by the
+source; do not infer statistical significance from unequal means.
 Use numeric percentages with %, such as 92%, never "92 percent".
 Operational aims to eliminate meetings, overhead or bureaucratic waste are not by
 themselves assertions that an intervention proves causality.

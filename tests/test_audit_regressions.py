@@ -48,7 +48,8 @@ def test_comparator_reaches_one_repair_and_final_review(monkeypatch, fixed):
     assert review["diagnostics"]["initial_warnings"]
     assert bool(review["diagnostics"]["final_warnings"]) != fixed
     edit, = ask.call_args_list[1].args[2]["edits"]
-    assert edit["sentence"] == ROW and edit["excerpts"] == {1: EVIDENCE}
+    assert edit["sentence"] == ROW and edit["source_ids"] == [1]
+    assert ask.call_args_list[1].args[2]["sources"][1]["excerpt"] == EVIDENCE
     assert "prose greater than 95%, table <95%" in edit["issue"]
     assert ask.call_count == 3 and body.endswith(replacement)
     assert review["diagnostics"]["review_status"] == ("completed" if fixed else "needs_review")

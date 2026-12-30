@@ -134,6 +134,38 @@ def pdf_creation_date(value: str) -> str | None:
         return None
 
 
+def is_presentation(url: str = "", title: str = "") -> bool:
+    """A deck is secondary presentation evidence even on an institutional host."""
+    url_hint = re.search(r"(?:^|[\W_])(?:presentations?|slides?|slide[ -]deck|retreat)(?:$|[\W_])",
+                         unquote(url or ""), re.I)
+    title_hint = re.search(r"\b(?:slides?|slide[ -]deck|retreat)\b|^(?:a |the )?presentation\b|\bpresentation (?:by|at|to)\b",
+                           title or "", re.I)
+    return bool(url_hint or title_hint)
+
+
+def presentation_metadata(lines: list[str]) -> dict:
+    """Use explicit cover-page labels/credentials only, never infer a presenter."""
+    if not is_presentation(title=" ".join(lines[:30])):
+        return {}
+    result = {"type": "presentation"}
+    for line in lines[:30]:
+        line = line.strip()
+        presenter = re.fullmatch(r"(?:Presented by[: ]+|Presenter[: ]+)(.{3,100})", line, re.I)
+        credentialed = re.fullmatch(
+            r"([A-Z][A-Za-z.'-]+(?: [A-Z][A-Za-z.'-]+){1,4}),\s*"
+            r"(?:MD|M\.D\.|PhD|Ph\.D\.|FACP|MPH|MBA)(?:[, ].*)?", line)
+        if presenter or credentialed:
+            value = (presenter or credentialed)[1]
+            value = re.sub(r",\s*(?:MD|M\.D\.|PhD|Ph\.D\.|FACP|MPH|MBA)\b.*", "", value)
+            result.setdefault("author", value)
+        organization = re.fullmatch(r"(.{3,140}?)\s+(?:Retreat|Presentation|Slide Deck)", line, re.I)
+        if organization and re.search(r"\b(?:System|University|Department|Institute|Agency|Council|Organization)\b", organization[1]):
+            result.setdefault("institution", organization[1])
+        if re.fullmatch(r"[A-Za-z]{3,9} \d{1,2},? (?:19|20)\d{2}", line):
+            result.setdefault("publication_date", line)
+    return result
+
+
 def lead_author(source: dict) -> str:
     """Short attribution for the evidence blocks, independent of BibTeX formatting."""
     author = source.get("author") or (source.get("citation_metadata") or {}).get("author") or ""
