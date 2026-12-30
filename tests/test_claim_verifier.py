@@ -151,7 +151,7 @@ def test_high_authority_first_with_no_padding(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "VERIFIED_SEARCH_URLS", set())
     domains = ["example.org", "www.nature.com", "pib.gov.in", "blog.testbook.com"]
 
-    def search_results(query):
+    def search_results(query, **kwargs):
         return [{"url": f"https://{host}/data", "domain": host, "title": "Research article",
                  "snippet": "Study findings for 2026", "query": query} for host in domains]
 

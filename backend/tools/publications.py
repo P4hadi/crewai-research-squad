@@ -5,7 +5,7 @@ from difflib import SequenceMatcher
 from urllib.parse import urlsplit
 
 from .search_tools import MAX_SOURCES, MIN_SOURCES, blocked_url, rejected_pages
-from .search_tools import authority_rank, clean_snippet, clean_title, publication_ids
+from .search_tools import authority_rank, clean_snippet, clean_title, publication_ids, registrable_domain, weak_empirical_source
 
 
 def normalized_title(title: str) -> str:
@@ -20,13 +20,14 @@ def same_title(a: str, b: str) -> bool:
     return a[:41] == b[:41] or SequenceMatcher(None, a, b).ratio() >= 0.82
 
 
-def curate(candidates: list[dict], limit: int) -> list[dict]:
+def curate(candidates: list[dict], limit: int, topic: str = "") -> list[dict]:
     """Keep ranking order, replacing a mirror in place with a better edition."""
     selected = []
     for item in candidates:
         url = item["url"]
         host = urlsplit(url).hostname or ""
-        if authority_rank(url, item.get("title")) > 3 or blocked_url(url) or url in rejected_pages():
+        if (authority_rank(url, item.get("title")) > 3 or blocked_url(url) or url in rejected_pages()
+                or weak_empirical_source(item, topic)):
             continue
         snippet = item.get("snippet") or ""
         title = clean_title(item.get("title"), url, snippet)
@@ -53,7 +54,7 @@ def curate(candidates: list[dict], limit: int) -> list[dict]:
 
     distinct = {}
     for source, _, _ in selected:
-        domain = (urlsplit(source["url"]).hostname or "").removeprefix("www.")
+        domain = registrable_domain(source["url"])
         previous = distinct.get(domain)
         if previous is None or priority(source) < priority(previous):
             distinct[domain] = source
@@ -65,4 +66,14 @@ def curate(candidates: list[dict], limit: int) -> list[dict]:
     primary_urls = {row["url"] for row in strong}
     secondary = sorted((row for row in ranked if row["url"] not in primary_urls), key=priority)
     shortfall = max(0, MIN_SOURCES - len(strong))
+    if len(strong) >= 3:
+        weak_count = 0
+        capped = []
+        for row in secondary:
+            if authority_rank(row["url"], row.get("title")) == 3:
+                if weak_count:
+                    continue
+                weak_count += 1
+            capped.append(row)
+        secondary = capped
     return (strong + secondary[:shortfall])[:min(limit, MAX_SOURCES)]

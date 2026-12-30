@@ -2,6 +2,7 @@
 
 from datetime import date
 import re
+from difflib import SequenceMatcher
 import unicodedata
 from urllib.parse import unquote, urlsplit
 
@@ -50,6 +51,10 @@ def source_doi(source: dict) -> str | None:
         match = re.search(r"(?i)\b10\.\d{4,9}/[-._;()/:a-z0-9]+", str(value or ""))
         if match:
             return re.sub(r"(?i)\.pdf$", "", match[0].rstrip(".,;:"))
+    rsc = re.fullmatch(r"([a-z]\d[a-z]{2}\d{5}[a-z])(?:_\d+)?\.pdf",
+                       path.rsplit("/", 1)[-1], re.I)
+    if rsc:
+        return "10.1039/" + rsc[1].lower()
     if url.hostname in {"www.nature.com", "nature.com"}:
         nature = re.fullmatch(r"/articles/(s\d{5}-\d{3}-\d+-[a-z0-9])(?:\.pdf)?/?", path, re.I)
         if nature:
@@ -236,6 +241,30 @@ def crossref_metadata(data: dict, doi: str) -> dict:
         "institution": record.get("institution"), "publisher": record.get("publisher"),
         "doi": doi,
     })
+
+
+def crossref_title_metadata(data: dict, title: str) -> dict:
+    """Accept only near-exact, publication-level title matches, never a topical hit."""
+    def normalized(value):
+        return " ".join(re.findall(r"\w+", value.casefold()))
+    wanted = normalized(title)
+    if len(wanted.split()) < 3:
+        return {}
+    message = data.get("message")
+    items = message.get("items", []) if isinstance(message, dict) else []
+    matches = []
+    for record in items if isinstance(items, list) else []:
+        if not isinstance(record, dict):
+            continue
+        names = record.get("title") or []
+        name = names[0] if isinstance(names, list) and names else names if isinstance(names, str) else ""
+        doi = source_doi({"doi": record.get("DOI")})
+        if not isinstance(name, str) or not doi:
+            continue
+        similarity = SequenceMatcher(None, wanted, normalized(name)).ratio()
+        if similarity >= 0.90:
+            matches.append((similarity, crossref_metadata({"message": record}, doi)))
+    return max(matches, key=lambda pair: pair[0])[1] if matches else {}
 
 
 _CONFERENCE = re.compile(r"(?i)\b(?:proceedings of|ICPC|ICSE|CHI|LLM4Code|international conference|workshop on)\b")
