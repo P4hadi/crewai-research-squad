@@ -31,6 +31,39 @@ def prose_word_count(text: str) -> int:
     return len(re.findall(r"\b\w+(?:[.â€™'-]\w+)*\b", prose))
 
 
+def normalize_percentages(text: str) -> str:
+    """Format numeric percentages only; preserve percentage-point measurements."""
+    return re.sub(r"(?i)(?<![\w.])(\d+(?:,\d{3})*(?:\.\d+)?)\s+percent\b", r"\1%", text)
+
+
+def strip_prose_footnotes(text: str) -> str:
+    """Remove source-heading footnotes without erasing ordinary physical unit exponents."""
+    units = {"mmol", "mol", "kpa", "mpa", "ghz", "mhz", "khz"}
+    def strip(match):
+        word = match[1]
+        return match[0] if word.casefold() in units else word
+    return re.sub(r"\b([A-Za-z][A-Za-z0-9'-]{2,})[\u00b9\u00b2\u00b3\u2020\u2021]+(?=\s|[;,:.)\]]|$)",
+                  strip, text)
+
+
+METHODOLOGY_RULES = """
+Employee retention/turnover concerns workers staying or leaving; employer policy
+continuation concerns organizations retaining a schedule. Never substitute policy
+continuation for a requested worker-retention endpoint. If no worker outcome is
+available, explicitly state that gap without inventing one.
+Preserve measurement instruments: Jira issue tracking is not git/repository commit
+timestamps. Objective logs are not participant self-reports; perceived meeting
+reductions do not establish measured time savings or actual hours worked.
+Distinguish any association from a dose-response association with larger changes:
+both group and individual associations may exist while only individual dose response
+is supported. Non-significance does not prove equivalence or non-inferiority; report
+uncertainty and whether an equivalence/non-inferiority margin was actually tested.
+Use numeric percentages with %, such as 92%, never "92 percent".
+Operational aims to eliminate meetings, overhead or bureaucratic waste are not by
+themselves assertions that an intervention proves causality.
+"""
+
+
 REPORT_SECTIONS = (
     "Abstract",
     "Key Technical Trends & Empirical Findings",
@@ -107,7 +140,7 @@ def missing_outcome(cell: str) -> bool:
 
 def report_guardrail(output, source_count: int | None = None) -> tuple[bool, Any]:
     """Ask the writer to correct unsupported formatting before saving its draft."""
-    text = output.raw.strip()
+    text = normalize_percentages(output.raw.strip())
     sections = re.split(r"(?m)^## +(.+?)\s*$", text)
     headings = sections[1::2]
     issues = []
@@ -277,7 +310,7 @@ class ResearchCrewTasks:
         return Task(
             description=self.report_config["report_writing_task"]["description"]
                         .replace("{minimum_sources}", str(MIN_SOURCES))
-                        .replace("{maximum_sources}", str(MAX_SOURCES)) + grounding,
+                        .replace("{maximum_sources}", str(MAX_SOURCES)) + grounding + METHODOLOGY_RULES,
             expected_output=self.report_config["report_writing_task"]["expected_output"],
             agent=agent,
             guardrail=validate_report,

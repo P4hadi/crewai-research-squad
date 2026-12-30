@@ -33,7 +33,7 @@ def curate(candidates: list[dict], limit: int, topic: str = "") -> list[dict]:
         title = clean_title(item.get("title"), url, snippet)
         ids = publication_ids(url, snippet) | set(item.get("publication_ids", ()))
         key = normalized_title(title)
-        if title == host:
+        if title == host or title == "Verified Source":
             key = ""
         preferred = host in {"pmc.ncbi.nlm.nih.gov", "pubmed.ncbi.nlm.nih.gov", "doi.org"}
         quality = (item.get("link_status") == "ok", bool(key), preferred, -authority_rank(url, title), len(key))

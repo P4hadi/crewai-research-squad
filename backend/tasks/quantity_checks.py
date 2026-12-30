@@ -264,7 +264,9 @@ _OBSERVATIONAL = re.compile(
 _EXPERIMENT = re.compile(r"\b(?:RCTs?|randomi[sz]ed (?:controlled )?(?:trial|experiment|study)s?|"
                          r"causal identification)\b", re.I)
 _PROOF = re.compile(r"\b(?:prov(?:e[sd]?|ing)|guarantees?|directly causes?|"
-                    r"establish(?:es|ed)? causal(?:ity| effects?)|eliminates?)\b", re.I)
+                    r"establish(?:es|ed)? causal(?:ity| effects?)|"
+                    r"eliminat(?:e[sd]?|ing)\s+(?:(?:all|the|any|clinical|selection|measurement|statistical|remaining)\s+){0,3}"
+                    r"(?:bias|risks?|errors?|burnout|fatigue|symptoms?|mortality|infections?))\b", re.I)
 
 
 _SIMULATION = re.compile(r"\b(?:stochastic|simulations?|simulated|modeled potential|modelled potential)\b", re.I)
@@ -426,6 +428,9 @@ def quantity_flags(body: str, evidence: dict) -> list[dict]:
                                       evidence_excerpt=excerpt, issue=issue, check_type=kind))
                     seen.add((kind, source, issue))
 
+            if re.search(r"(?i)\d(?:[\d,.]*\d)?\s+percent\b", sentence):
+                flag("percentage_format", ids[0], evidence[ids[0]]["excerpt"],
+                     "Use % after numeric percentages rather than the word percent.")
             if not table and _WRITTEN_STAT.search(sentence):
                 flag("written_statistic", ids[0], evidence[ids[0]]["excerpt"],
                      "Write percentages and decimals as exact source numerals.")

@@ -35,6 +35,8 @@ from backend.tools.search_tools import (
     authority_tier,
     authority_rank,
     check_candidates,
+    topic_pillars,
+    pillar_matches,
     BACKFILL_DOMAINS,
     weak_empirical_source,
     clean_title as _clean_title,
@@ -47,6 +49,7 @@ from backend.tools.search_tools import (
     apify_session,
     enrich_snippet,
     search_tavily_results,
+    research_topic,
 )
 from datetime import datetime, timezone
 from .tools.bibliography import bibtex_entry, lead_author, publication_year
@@ -124,6 +127,11 @@ def compact_citations(body: str, sources: list[dict], verification: dict) -> tup
         if "issue" in claim:
             claim["issue"] = re.sub(r"(?i)(\b(?:source|reference|for|in|from)\s+)\[(\d+(?:\s*,\s*\d+)*)\]",
                                     remap_issue, claim["issue"])
+            claim["issue"] = re.sub(
+                r"(?i)(\b(?:source|reference)\s+)(\d+)\b(?!\s*/\s*\d)",
+                lambda match: match[1] + (str(mapping[int(match[2])]) if int(match[2]) in mapping else "(not cited)"),
+                claim["issue"])
+
     cited = [dict(sources[old - 1], citation_num=new) for old, new in mapping.items()]
     return body, cited
 
@@ -271,34 +279,15 @@ def _curation_summary(audit: dict, ranked: list[dict], selected: set[str]) -> di
     }
 
 
-def topic_pillars(topic: str) -> list[str]:
-    """Recognize explicit colon-separated lists without inventing topic categories."""
-    if ":" not in topic:
-        return []
-    tail = topic.split(":", 1)[1]
-    parts = [re.sub(r"^and\s+", "", p.strip(), flags=re.I).strip(" .")
-             for p in re.split(r",|;|\s+and\s+", tail)]
-    parts = list(dict.fromkeys(p for p in parts if len(p) >= 3))
-    return parts[:4] if len(parts) >= 2 else []
-
-
 def _pillar_supported(pillar: str, sources: list[dict]) -> bool:
-    terms = {w.casefold().removesuffix("s") for w in re.findall(r"\w+", pillar)
-             if len(w) > 2 and w.casefold() not in {"the", "and", "for", "with"}}
-    if not terms:
-        return True
-    for source in sources:
-        words = {w.casefold().removesuffix("s") for w in re.findall(
-            r"\w+", (source.get("title") or "") + " " + (source.get("snippet") or ""))}
-        if len(terms & words) >= max(1, (len(terms) * 2 + 2) // 3):
-            return True
-    return False
+    return any(pillar_matches(pillar, (row.get("title") or "") + " " + (row.get("snippet") or ""))
+               for row in sources)
 
 
 async def _check_with_backfill(topic: str, ranked: list[dict], audit: dict | None) -> list[dict]:
     """Bounded institutional backfill for a source shortfall or missing explicit pillars."""
     eligible = [row for row in ranked if not weak_empirical_source(row, topic)]
-    checked = await check_candidates(eligible, audit)
+    checked = await check_candidates(eligible, audit, topic=topic)
     before_filter = len(checked)
     checked = [row for row in checked if not weak_empirical_source(row, topic)]
     rejected = len(ranked) - len(eligible) + before_filter - len(checked)
@@ -324,7 +313,7 @@ async def _check_with_backfill(topic: str, ranked: list[dict], audit: dict | Non
             audit["backfill_query_ran"] = True
             audit["backfill_query_count"] += 1
             audit["pillar_backfill_queries"] += bool(pillar)
-        results = await asyncio.to_thread(search_tavily_results, query, include_domains=BACKFILL_DOMAINS)
+        results = await asyncio.to_thread(search_tavily_results, query, include_domains=BACKFILL_DOMAINS, topic=topic)
         extra = []
         for row in results:
             url = row["url"]
@@ -334,7 +323,7 @@ async def _check_with_backfill(topic: str, ranked: list[dict], audit: dict | Non
                 seen.add(url)
         if extra:
             counts = {}
-            additions = await check_candidates(extra, counts)
+            additions = await check_candidates(extra, counts, topic=topic)
             checked.extend(additions)
             ranked.extend(extra)
             if audit is not None:
@@ -364,12 +353,12 @@ async def run_research_phase_task(session_id: int, topic: str):
         try:
             if TOKEN_SAVER_MODE:
                 # â”€â”€ Token-Saver Mode Phase 1: 1 Planner LLM call + deterministic Python â”€â”€â”€â”€â”€â”€
-                with apify_session():
+                with apify_session(), research_topic(topic):
                     result_str = await _run_research_phase_token_saver(topic, audit)
                     sources = parse_dossier_to_sources(session_id, result_str, excluded_urls=EXCLUDED_SEARCH_URLS, topic=topic)
             else:
                 crew = HierarchicalResearchCrew(Path(__file__).resolve().parent.parent)
-                with apify_session():
+                with apify_session(), research_topic(topic):
                     result = await asyncio.to_thread(crew.run_research_phase, topic)
                     # Crew searches can contain verified alternates outside the dossier.
                     pool = search_pool()
@@ -428,7 +417,7 @@ async def _run_research_phase_token_saver(topic: str, audit: dict | None = None)
     candidates = []
     seen_urls = set()
     for query in queries:
-        results = await asyncio.to_thread(search_tavily_results, query)
+        results = await asyncio.to_thread(search_tavily_results, query, topic=topic)
         for candidate in results:
             if candidate["url"] in seen_urls:
                 continue
