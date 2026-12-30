@@ -76,7 +76,8 @@ def test_targeted_revision(monkeypatch, sentence, evidence, reason, score):
     assert ask.call_count == 3
     assert ask.call_args_list[0].args[0].startswith("groq/")
     payload = ask.call_args_list[1].args[2]
-    assert payload == {"edits": [{"sentence": sentence, "excerpts": {1: evidence}, "issue": reason}]}
+    assert payload["edits"] == [{"sentence": sentence, "source_ids": [1], "issue": reason}]
+    assert payload["sources"][1]["excerpt"] == evidence
     assert ask.call_args_list[2].args[2]["report"] == body
 
 
@@ -213,7 +214,7 @@ def test_retained_draft_keeps_safe_diagnostics_and_compacted_ids(monkeypatch, fa
     monkeypatch.setenv("WRITER_FALLBACK_MODELS", "")
     monkeypatch.setenv("GROQ_API_KEY", "fixture")
     monkeypatch.setenv("GEMINI_API_KEY", "fixture")
-    original = "Approximately 50% of the workforce works remotely [5]."
+    original = "Approximately 50 million workers work remotely [5]."
     report = draft(original).replace("## Abstract\n\n", "## Abstract\n\nIntro [8, 4]. ")
     sources = [{"url": f"https://example.edu/{i}", "snippet": f"Private source {i}."} for i in range(1, 9)]
     monkeypatch.setattr(verifier, "report_guardrail", lambda out, _: (True, out.raw))
@@ -244,7 +245,8 @@ def test_national_event_does_not_mask_workforce_estimates(event):
               "Around 50% of modern professionals work remotely [1].")
     evidence = {1: {"excerpt": "Response 84.6%. Employees 50%."}}
     flags = verifier.local_flags(report, evidence)
-    assert len(flags) == 2 and all("50%" in f["sentence"] for f in flags)
+    assert flags == []  # Percentages alone are not population headcounts.
+    assert verifier.undated_population_stat("Approximately 50 million workers work remotely.")
     assert not verifier.quantity_flags(report.splitlines()[0], evidence)
 
 

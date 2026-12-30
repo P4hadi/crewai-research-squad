@@ -80,7 +80,7 @@ def test_eight_of_ten_renumbered_with_grouped_and_repeated_ids():
     ("143 out of 202 stated as 73.76% [1].", "Study results", "70.79%"),
     ("143 (73.76%) [1].", "A total of 202 trials were analyzed.", "70.79%"),
     ("Of 143 studies, 73 (36.14%) were surveys [1].", "202 studies were analyzed.", "51.05%"),
-    ("India has 30% of the workforce in rural areas [1].", "Survey", "year"),
+    ("India has 30 million workers in rural areas [1].", "Survey", "year"),
     ("Indian hospitals must comply with HIPAA and GDPR [1].", "Privacy", "regulation"),
     ("Screening reduces travel and waiting times [1].", "Accuracy was 85%.", "endpoint"),
 ])

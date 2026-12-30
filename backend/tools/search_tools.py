@@ -21,7 +21,7 @@ from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit
 from .bibliography import (
     arxiv_identifier, arxiv_metadata, citation_metadata, crossref_metadata, display_title,
     linked_metadata, source_doi, publication_year, crossref_title_metadata,
-    pubmed_identifier, pubmed_summary_metadata, pdf_creation_date,
+    pubmed_identifier, pubmed_summary_metadata, pdf_creation_date, is_presentation, presentation_metadata,
 )
 from .sentences import split_sentences
 from crewai.tools import tool
@@ -143,7 +143,7 @@ def authority_rank(url: str, title: str = "") -> int:
             or re.match(r"^\s*\d{2,}\+?\s+.{0,70}\bstatistics\b", title or "", re.I)):
         return 3
     if matches_domain(host, INSTITUTIONAL_DOMAINS):
-        return 1
+        return 2 if is_presentation(url, title) else 1
     if host == "axi.lims.ac.uk" and parsed.path.startswith("/paper/"):
         return 1
     if ("/article/" in parsed.path
@@ -551,7 +551,7 @@ class _PublicResolver(aiohttp.ThreadedResolver):
 _OUTAGE = re.compile(r"\b(?:temporarily (?:offline|unavailable)|under maintenance|"
                      r"(?:site|website|service) is currently unavailable|scheduled maintenance in progress)\b", re.I)
 _CHALLENGE = re.compile(r"\b(?:just (?:a )?moment|enable javascript and cookies|access denied|"
-                        r"client challenge|checking your browser|verify (?:you are|you're) human|captcha)\b", re.I)
+                        r"client challenge|cookies must be enabled|enable cookies|checking your browser|verify (?:you are|you're) human|captcha)\b", re.I)
 
 
 def interstitial_status(text: str) -> str | None:
@@ -716,6 +716,7 @@ def pdf_heading_metadata(lines: list[str], sizes: list[float] | None = None) -> 
         years = set(re.findall(r"\b(?:19|20)\d{2}\b", tags["title"]))
         if len(years) == 1:
             tags.update(document_year=years.pop(), year_provenance="document_title")
+    tags = {**presentation_metadata(lines), **tags}
     return citation_metadata({**tags, "citation_title": tags.get("title")})
 
 
@@ -905,7 +906,7 @@ async def check_candidates(candidates: list[dict], audit: dict | None = None, *,
             elif metadata.get("pdf_creation_date") and not publication_year({**item, **metadata}):
                 metadata.update(publication_year=metadata["pdf_creation_date"][:4], year_provenance="pdf_creation_date")
             if (metadata.get("institution") and not metadata.get("journal")
-                    and metadata.get("type") not in {"article", "journal-article", "proceedings-article"}):
+                    and metadata.get("type") not in {"article", "journal-article", "proceedings-article", "presentation"}):
                 metadata["type"] = "report"
         pmid = pubmed_identifier(item)
         if pmid:

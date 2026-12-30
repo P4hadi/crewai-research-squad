@@ -242,14 +242,35 @@ def _document_conflicts(rows, prose, evidence):
 
 
 def undated_population_stat(text: str) -> bool:
-    """A national event's respondents are not a national population estimate."""
-    text = re.sub(r"\bnational\s+(?:conference|meeting|symposium|convention)s?\b", "", text, flags=re.I)
-    return bool(
-        re.search(r"\b(?:national\w*|population|workforce|physicians?|doctors?|nurses?|"
-                  r"professionals?|health workers?|medical staff)\b", text, re.I)
-        and re.search(r"\d[\d,.]*\s*(?:%|percent|per\s+\d|million|lakh|crore|physicians?|doctors?|nurses?)", text, re.I)
-        and not re.search(r"\b(?:19|20)\d{2}\b|historical|undated|year unspecified", text, re.I)
-    )
+    """Only undated demographic headcounts, not outcomes or workforce advice."""
+    if re.search(r"\b(?:19|20)\d{2}\b|historical|undated|year unspecified", text, re.I):
+        return False
+    return bool(re.search(
+        r"\b\d[\d,.]*\s*(?:(?:thousand|million|billion|lakh|crore)s?\s+)?"
+        r"(?:residents?|workers?|adults?|people|persons?|inhabitants?|employees?|"
+        r"physicians?|doctors?|nurses?|professionals?|health workers?)\b", text, re.I))
+
+
+def _conduct_year_supported(excerpt: str, year: str) -> bool:
+    # Ignore publication labels. Require a collection/conduct cue in the same
+    # clause, and a period that actually includes this year.
+    cue = re.compile(r"\b(?:data (?:collection|were collected|was collected)|"
+                     r"collected (?:data|between|from|in|during)|enroll(?:ed|ment)|"
+                     r"recruit(?:ed|ment)|conducted|carried out|admissions?)\b", re.I)
+    excerpt = re.sub(r"^\[Primary Abstract \| Year: \d{4}\]\s*", "", excerpt)
+    for sentence in split_sentences(excerpt):
+        for clause in re.split(r";|\b(?:but|whereas)\b", sentence):
+            match = cue.search(clause)
+            if not match:
+                continue
+            period = re.split(r"\b(?:published|released|accepted|submitted|publication)\b",
+                              clause[match.end():], maxsplit=1, flags=re.I)[0]
+            if re.search(r"\b" + year + r"\b", period):
+                return True
+            span = re.search(r"\b((?:19|20)\d{2})\s*(?:to|through|[-\u2013])\s*((?:19|20)\d{2})\b", period)
+            if span and int(span[1]) <= int(year) <= int(span[2]):
+                return True
+    return False
 
 
 _NUMBER_WORD = (r"(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|"
@@ -345,8 +366,15 @@ def _study_flags(body, evidence, years):
     prior = {}
     body = re.split(r"(?im)^#{1,3}\s+References\b", body, maxsplit=1)[0]
     for block in re.split(r"\n\s*\n", body):
-        prose = " ".join(line for line in block.splitlines() if not line.lstrip().startswith(("#", "|")))
-        warned = set()
+        prose = "\n".join(line for line in block.splitlines() if not line.lstrip().startswith(("#", "|")))
+        sentences = split_sentences(prose)
+        paragraph_ids = {int(n) for group in _CITE.findall(prose) for n in group.split(",")}
+        for i in sorted(paragraph_ids & years.keys()):
+            if not re.search(r"\b" + years[i] + r"\b", prose):
+                target = next(s for s in sentences if i in {int(n) for g in _CITE.findall(s) for n in g.split(",")})
+                yield dict(sentence=target.strip(), cited_source=i, evidence_excerpt=evidence[i]["excerpt"],
+                           issue=f"Include publication year {years[i]} for [{i}] in the paragraph.",
+                           check_type="missing_publication_year")
         scope = metric = None
         for line in block.splitlines():
             table = line.lstrip().startswith("|")
@@ -368,15 +396,11 @@ def _study_flags(body, evidence, years):
                     return dict(sentence=sentence.strip(), cited_source=i, evidence_excerpt=evidence[i]["excerpt"],
                                 issue=issue, check_type=code)
 
-                context = prose
                 if table:
-                    context = cells[scope] if 0 <= scope < len(cells) else ""
-                for i in sorted(ids & years.keys()):
-                    if not re.search(r"\b" + years[i] + r"\b", context) and (table or i not in warned):
-                        where = "scope cell" if table else "paragraph"
-                        yield finding("missing_publication_year", i,
-                                      f"Include publication year {years[i]} for [{i}] in the {where}.")
-                        warned.add(i)
+                    for i in sorted(ids & years.keys()):
+                        if not re.search(r"\b" + years[i] + r"\b", line):
+                            yield finding("missing_publication_year", i,
+                                          f"Include publication year {years[i]} for [{i}] in the table row.")
                 if table and metric < len(cells):
                     key = _outcome_key(cells[0], cells[metric])
                     if not key:
@@ -427,6 +451,12 @@ def quantity_flags(body: str, evidence: dict) -> list[dict]:
                     flags.append(dict(sentence=sentence.strip(), cited_source=source,
                                       evidence_excerpt=excerpt, issue=issue, check_type=kind))
                     seen.add((kind, source, issue))
+
+            for conduct in re.finditer(r"\bconducted\s+in\s+((?:19|20)\d{2})\b", sentence, re.I):
+                for i in ids:
+                    if conduct[1] == years.get(i) and not _conduct_year_supported(evidence[i]["excerpt"], conduct[1]):
+                        flag("conduct_publication_year", i, evidence[i]["excerpt"],
+                             "Publication year does not establish the study-conduct or data-collection year.")
 
             if re.search(r"(?i)\d(?:[\d,.]*\d)?\s+percent\b", sentence):
                 flag("percentage_format", ids[0], evidence[ids[0]]["excerpt"],
