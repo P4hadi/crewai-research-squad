@@ -22,7 +22,15 @@ DEFAULT_PLANNER = "groq/openai/gpt-oss-20b"
 DEFAULT_WRITER = "gemini/gemini-3.8-flash"
 
 
-DEFAULT_WRITER_FALLBACKS = "gemini/gemini-3.5-flash-lite,groq/llama-3.3-70b-versatile,groq/openai/gpt-oss-20b"
+DEFAULT_WRITER_FALLBACKS = "gemini/gemini-3.5-flash-lite,groq/openai/gpt-oss-120b,groq/openai/gpt-oss-20b"
+
+# Input migration only: these aliases must never become configured LLM calls.
+LEGACY_GROQ_ALIASES = {"groq/llama-3.3-70b-versatile": "groq/openai/gpt-oss-120b"}
+
+
+def configured_model(model: str) -> str:
+    model = model.strip()
+    return LEGACY_GROQ_ALIASES.get(model, LEGACY_GROQ_ALIASES.get("groq/" + model, model))
 T = TypeVar("T")
 
 
@@ -30,7 +38,7 @@ def _fallback_chain(primary: str) -> list[str]:
     models = []
     fallbacks = os.getenv("WRITER_FALLBACK_MODELS", DEFAULT_WRITER_FALLBACKS)
     for entry in [primary, *fallbacks.split(",")]:
-        model = entry.strip()
+        model = configured_model(entry)
         provider, _, name = model.partition("/")
         if provider not in {"gemini", "groq"} or not name or model in models:
             continue
@@ -64,7 +72,7 @@ def provider_error(exc: BaseException) -> tuple[int | None, str | None]:
                 status = status or int(value)
         status = status or {"InternalServerError": 500, "BadGateway": 502, "BadGatewayError": 502,
                             "ServiceUnavailable": 503, "ServiceUnavailableError": 503,
-                            "GatewayTimeout": 504, "GatewayTimeoutError": 504}.get(type(exc).__name__)
+                            "GatewayTimeout": 504, "GatewayTimeoutError": 504, "NotFoundError": 404}.get(type(exc).__name__)
         bad_request |= type(exc).__name__ == "BadRequestError"
         body = getattr(exc, "body", None)
         if isinstance(body, (str, bytes)):
@@ -152,11 +160,7 @@ def with_model_fallback(role: str, primary: str, call: Callable[[str], T], *, re
     # At most two switches, even when a typed HTTP 400 precedes bad output.
     bounded = role in {"Claim Verifier", "Claim repair"}
     if bounded:
-        # Existing deployments may still have the old writer list in their environment.
-        chain = list(dict.fromkeys(
-            "groq/openai/gpt-oss-120b" if model == "groq/llama-3.3-70b-versatile" else model
-            for model in chain
-        ))[:3]
+        chain = chain[:3]
     for index, model in enumerate(chain):
         attempts = 2 if retry and not bounded and index == 0 else 1
         for attempt in range(attempts):
@@ -164,9 +168,18 @@ def with_model_fallback(role: str, primary: str, call: Callable[[str], T], *, re
                 return call(model)
             except Exception as exc:
                 status, subtype = provider_error(exc)
-                if status in (401, 403) or subtype in _TERMINAL_CODES:
+                # Missing Writer models are configuration-specific; try the next
+                # configured model once. Keep authentication and verifier client bugs terminal.
+                missing_writer = role == "Writer" and (
+                    status == 404 or subtype in {"model_not_found", "model_decommissioned"}
+                    or (status is None and re.search(
+                        r"\b(?:NotFoundError|model_not_found|model_decommissioned)\b",
+                        f"{type(exc).__name__} {exc}", re.I)))
+                if status in (401, 403) or (subtype in _TERMINAL_CODES and not missing_writer):
                     raise
-                if bounded and isinstance(exc, VerifierResponseError):
+                if missing_writer:
+                    reason = "model_not_found"
+                elif bounded and isinstance(exc, VerifierResponseError):
                     reason = exc.category
                 elif status == 400:
                     if not bounded or subtype not in _VERIFIER_REJECTIONS:
@@ -176,7 +189,7 @@ def with_model_fallback(role: str, primary: str, call: Callable[[str], T], *, re
                     reason = _transient_reason(exc)
                 if not reason:
                     raise
-                if attempt + 1 < attempts and reason != "empty response":
+                if attempt + 1 < attempts and reason not in {"empty response", "model_not_found"}:
                     logger.warning("%s model %s unavailable (%s); retrying once in 5s", role, model, reason)
                     time.sleep(5)
                     continue
@@ -192,7 +205,7 @@ def _model_name(provider: str, model: str) -> str:
     name = model.strip().removeprefix(provider + "/")
     if name.startswith(("groq/", "gemini/")):
         raise ValueError(f"Expected a {provider} model")
-    return f"{provider}/{name}"
+    return configured_model(f"{provider}/{name}")
 
 
 def _planner_model() -> str:
@@ -200,7 +213,7 @@ def _planner_model() -> str:
 
 
 def _writer_model() -> str:
-    model = (os.getenv("WRITER_MODEL") or DEFAULT_WRITER).strip()
+    model = configured_model(os.getenv("WRITER_MODEL") or DEFAULT_WRITER)
     return _model_name("groq" if model.startswith("groq/") else "gemini", model)
 
 
@@ -230,6 +243,7 @@ def log_provider_split() -> None:
 
 
 def _phase_llm(model: str, max_tokens: int) -> LLM:
+    model = configured_model(model)
     provider = model.split("/", 1)[0]
     key = os.getenv(f"{provider.upper()}_API_KEY", "").strip()
     if not key:
@@ -242,11 +256,11 @@ def _phase_llm(model: str, max_tokens: int) -> LLM:
 
 def get_writer_llm(model: str | None = None) -> LLM:
     """Own retry timing here instead of stacking SDK and agent retry loops."""
-    model = model or writer_model()
+    model = configured_model(model or writer_model())
     if model.startswith("gemini/"):
         return LLM(model=model, api_key=os.environ["GEMINI_API_KEY"].strip(), max_tokens=4096,
                    client_params={"http_options": {"retry_options": {"attempts": 1}}})
-    options = {"reasoning_effort": "low"} if model == "groq/openai/gpt-oss-20b" else {}
+    options = {"reasoning_effort": "low"} if model in {"groq/openai/gpt-oss-20b", "groq/openai/gpt-oss-120b"} else {}
     return LLM(model=model, api_key=os.environ["GROQ_API_KEY"].strip(), max_tokens=4096, **options,
                temperature=0.3, num_retries=0)
 
