@@ -37,6 +37,8 @@ from backend.tools.search_tools import (
     check_candidates,
     topic_pillars,
     pillar_matches,
+    pillar_outcome_supported,
+    off_domain_source,
     BACKFILL_DOMAINS,
     weak_empirical_source,
     clean_title as _clean_title,
@@ -279,9 +281,8 @@ def _curation_summary(audit: dict, ranked: list[dict], selected: set[str]) -> di
     }
 
 
-def _pillar_supported(pillar: str, sources: list[dict]) -> bool:
-    return any(pillar_matches(pillar, (row.get("title") or "") + " " + (row.get("snippet") or ""))
-               for row in sources)
+def _pillar_supported(pillar: str, sources: list[dict], topic: str = "") -> bool:
+    return any(pillar_outcome_supported(pillar, row, topic) for row in sources)
 
 
 async def _check_with_backfill(topic: str, ranked: list[dict], audit: dict | None) -> list[dict]:
@@ -292,13 +293,15 @@ async def _check_with_backfill(topic: str, ranked: list[dict], audit: dict | Non
     checked = [row for row in checked if not weak_empirical_source(row, topic)]
     rejected = len(ranked) - len(eligible) + before_filter - len(checked)
     primary = [row for row in checked if row.get("link_status") == "ok"
-               and authority_rank(row["url"], row.get("title")) <= 2]
+               and authority_rank(row["url"], row.get("title")) <= 2 and not off_domain_source(row, topic)]
     before = len(curate(primary, MAX_SOURCES, topic))
-    missing = [pillar for pillar in topic_pillars(topic) if not _pillar_supported(pillar, primary)]
+    selected = curate(checked, MAX_SOURCES, topic)[:5]
+    missing = [pillar for pillar in topic_pillars(topic) if not _pillar_supported(pillar, selected, topic)]
+    off_domain = any(off_domain_source(row, topic) for row in selected)
     if audit is not None:
         audit.update(backfill_query_yield=0, backfill_query_ran=False, backfill_query_count=0,
                      rejected_weak=rejected, pillar_backfill_queries=0)
-    if before >= MIN_SOURCES and not missing:
+    if before >= MIN_SOURCES and not missing and not off_domain:
         return checked
 
     # One query per missing pillar (up to four), otherwise one general institutional query.
@@ -340,7 +343,7 @@ async def _check_with_backfill(topic: str, ranked: list[dict], audit: dict | Non
         representative = next((row for row in checked if row.get("link_status") == "ok"
                                and authority_rank(row["url"], row.get("title")) <= 2
                                and not weak_empirical_source(row, topic)
-                               and _pillar_supported(pillar, [row])), None)
+                               and _pillar_supported(pillar, [row], topic)), None)
         if representative is not None and representative not in representatives:
             representatives.append(representative)
     return representatives + [row for row in checked if row not in representatives]

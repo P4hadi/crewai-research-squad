@@ -93,7 +93,7 @@ def test_material_finding_survives_merging_with_year_reminder():
 
 
 @pytest.mark.parametrize("stage", ["review", "repair", "recheck"])
-def test_groq_json_rejection_falls_back_with_redacted_stage(monkeypatch, stage):
+def test_groq_json_rejection_recovers_with_redacted_stage(monkeypatch, stage):
     monkeypatch.setenv("GROQ_API_KEY", "fixture-secret")
     monkeypatch.setenv("GEMINI_API_KEY", "fixture-secret")
     monkeypatch.setenv("WRITER_FALLBACK_MODELS", "gemini/gemini-3.5-flash-lite")
@@ -114,7 +114,7 @@ def test_groq_json_rejection_falls_back_with_redacted_stage(monkeypatch, stage):
     finally:
         verifier._request.reset(token)
     assert result["replacements"] if repair else result.score == 9.2
-    assert transport.call_count == 2 and transport.call_args.args[0] == "gemini/gemini-3.5-flash-lite"
+    assert transport.call_count == 2 and transport.call_args.args[0] == "groq/openai/gpt-oss-20b"
     attempt, = metadata["failed_attempts"]
     assert attempt["stage"] == stage and attempt["http_status"] == 400
     assert attempt["error_subtype"] == "json_validate_failed"

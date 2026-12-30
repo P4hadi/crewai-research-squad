@@ -418,6 +418,44 @@ def _study_flags(body, evidence, years):
                     history.append((ids, direction))
 
 
+_PERCENT_RANGE = re.compile(
+    r"(?<![\w.])(\d+(?:\.\d+)?)\s*(?:%|per\s*cent)?\s*(?:to|[-\u2013\u2014])\s*"
+    r"(\d+(?:\.\d+)?)\s*(?:%|per\s*cent)(?![A-Za-z])", re.I)
+
+
+def _percent_intervals(text):
+    text = _CI_LEVEL.sub("", text)
+    ranges = []
+    for match in _PERCENT_RANGE.finditer(text):
+        low, high = map(Decimal, match.groups())
+        if 0 <= low <= high <= 100:
+            ranges.append((low, high))
+    return ranges
+
+
+def _complement_supported(measure, excerpts):
+    if measure.unit != "%" or not re.search(
+            r"\b(?:remain(?:ing|der)?|residual|uncaptured|uncovered|not captured|rest)\b",
+            measure.context, re.I):
+        return False
+    claim_ranges = _percent_intervals(measure.context)
+    for excerpt in excerpts:
+        ranges = _percent_intervals(excerpt)
+        if claim_ranges:
+            for low, high in ranges:
+                expected = (100 - high, 100 - low)
+                if expected in claim_ranges and measure.value in expected:
+                    return True
+        else:
+            # Do not claim one exact complement of an uncertain source interval.
+            masked = _PERCENT_RANGE.sub("", _CI_LEVEL.sub("", excerpt))
+            for source in _measures(masked):
+                if source.unit == "%" and not source.comparator and 0 <= source.total <= 100:
+                    if measure.total == 100 - source.total:
+                        return True
+    return False
+
+
 def quantity_flags(body: str, evidence: dict) -> list[dict]:
     """Flag possible discrepancies. No provider, filesystem or model dependencies."""
     # Publication dates label the citation, not the measurement period.
@@ -513,6 +551,13 @@ def quantity_flags(body: str, evidence: dict) -> list[dict]:
                     else:
                         prose.append((q, set(ids)))
                 if q.unit == "year" and any(str(q.value) == years.get(i) for i in ids):
+                    continue
+                if _complement_supported(q, [evidence[i]["excerpt"] for i in ids]):
+                    for i in ids:
+                        excerpt = evidence[i]["excerpt"]
+                        if _complement_supported(q, [excerpt]) and _status_issue(_clause(q), excerpt):
+                            flag("status", i, excerpt,
+                                 "A derived complement retains the source's forecast or target status.")
                     continue
                 problem = _compare(q, candidates)
                 if problem:
