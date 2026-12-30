@@ -64,11 +64,20 @@ def arxiv_identifier(source: dict) -> str | None:
     match = re.fullmatch(pattern, str(explicit or ""))
     if match:
         return match[1]
+    match = re.fullmatch(r"/paper/" + pattern + r"/?", url.path)
+    if match:
+        return match[1]
     if url.hostname in {"arxiv.org", "www.arxiv.org", "ar5iv.labs.arxiv.org", "export.arxiv.org"}:
         match = re.fullmatch(r"/(?:abs|pdf|html)/" + pattern + r"(?:\.pdf)?/?", url.path)
     else:
         match = re.search(r"\barXiv:\s*" + pattern + r"\b", source.get("snippet") or "", re.I)
     return match[1] if match else None
+
+
+def lead_author(source: dict) -> str:
+    """Short attribution for the evidence blocks, independent of BibTeX formatting."""
+    author = source.get("author") or (source.get("citation_metadata") or {}).get("author") or ""
+    return str(author).split(" and ")[0][:60]
 
 
 def publication_year(source: dict) -> str | None:
@@ -116,14 +125,15 @@ def publication_year(source: dict) -> str | None:
 
 
 def citation_metadata(record: dict) -> dict:
-    """Keep just bibliographic fields; never persist page text or search queries."""
+    """Extract publication fields. The caller consumes the abstract before persistence."""
     values = {}
     if isinstance(record.get("metadata"), dict):
         record = {**record["metadata"], **record}
     for key, aliases in {
         "author": ("citation_author", "citation_authors", "authors", "author", "dc.creator"),
         "journal": ("citation_journal_title", "journal", "journal_title", "prism.publicationname"),
-        "venue": ("venue", "citation_conference_title"),
+        "abstract": ("citation_abstract", "abstract"),
+        "venue": ("venue", "citation_conference_title", "booktitle"),
         "publisher": ("citation_publisher", "publisher", "dc.publisher", "og:site_name"),
         "institution": ("citation_institution", "citation_dissertation_institution", "citation_technical_report_institution",
                         "institution", "school"),
@@ -162,7 +172,7 @@ def citation_metadata(record: dict) -> dict:
         normalized = source_doi({"doi": values.pop("doi")})
         if normalized:
             values["doi"] = normalized
-    if record.get("citation_conference_title"):
+    if record.get("citation_conference_title") or record.get("booktitle"):
         values.setdefault("type", "inproceedings")
     if record.get("citation_technical_report_institution"):
         values.setdefault("type", "report")
@@ -193,6 +203,7 @@ def linked_metadata(document) -> dict:
         if isinstance(identifier, dict):
             identifier = identifier.get("value")
         return citation_metadata({
+            "abstract": node.get("abstract"),
             "citation_title": node.get("headline") or node.get("name"),
             "citation_author": node.get("author"),
             "citation_journal_title": journal if kind == "ScholarlyArticle" or (
@@ -216,10 +227,15 @@ def crossref_metadata(data: dict, doi: str) -> dict:
     return citation_metadata({
         "citation_title": record.get("title"), "author": record.get("author"),
         "year": year if isinstance(year, int) and 1900 <= year <= 2099 else None, "type": record.get("type"),
+        "abstract": record.get("abstract"),
+        "venue": record.get("container-title") if record.get("type") == "proceedings-article" else None,
         "journal": record.get("container-title") if record.get("type") == "journal-article" else None,
         "institution": record.get("institution"), "publisher": record.get("publisher"),
         "doi": doi,
     })
+
+
+_CONFERENCE = re.compile(r"(?i)\b(?:proceedings of|ICPC|ICSE|CHI|LLM4Code|international conference|workshop on)\b")
 
 
 def arxiv_metadata(data: bytes, identifier: str) -> dict:
@@ -233,7 +249,14 @@ def arxiv_metadata(data: bytes, identifier: str) -> dict:
         url = entry.findtext("{*}id", "").strip()
         if arxiv_identifier({"url": url}) != identifier:
             continue
+        venue = entry.findtext("{*}journal_ref")
+        comment = entry.findtext("{*}comment", "")
+        if not venue and _CONFERENCE.search(comment):
+            venue = comment
         return citation_metadata({
+            "arxiv_id": identifier,
+            "abstract": entry.findtext("{*}summary"),
+            "venue": venue,
             "citation_title": entry.findtext("{*}title"),
             "published_date": entry.findtext("{*}published"),
             "authors": [name.text for name in entry.findall("{*}author/{*}name")],
@@ -247,6 +270,11 @@ def _entry_type(source: dict) -> str:
     host = url.hostname or ""
     kind = str(source.get("type") or "").lower()
     label = " ".join([kind, source["title"], (source.get("snippet") or "")[:500]])
+    venue = source.get("venue") or source.get("journal") or ""
+    if (source.get("citation_conference_title") or source.get("booktitle") or _CONFERENCE.search(venue)
+            or kind in {"conference", "proceedings", "conference paper", "conference-paper",
+                        "proceedings-article", "inproceedings"}):
+        return "inproceedings"
     if re.search(r"(?i)\b(?:ph\.?d\.?(?: thesis)?|phdthesis|doctoral (?:thesis|dissertation)|doctor of philosophy)\b", label):
         return "phdthesis"
     if re.search(r"(?i)\b(?:master(?:'s|s)? (?:degree |research )?thesis|mastersthesis|master of (?:arts|science))\b", label):
@@ -255,9 +283,6 @@ def _entry_type(source: dict) -> str:
             or kind in {"report", "technical-report", "techreport"}
             or (re.search(r"\.gov(?:\.[a-z]+)?$", host) and re.search(r"\breport\b", source["title"], re.I))):
         return "techreport"
-    if (kind in {"conference paper", "conference-paper", "proceedings-article", "inproceedings"}
-            or source.get("citation_conference_title")):
-        return "inproceedings"
     if (source.get("journal") or kind in {"article", "journal-article", "journalarticle"}
             or host in {"pmc.ncbi.nlm.nih.gov", "pubmed.ncbi.nlm.nih.gov", "ieeexplore.ieee.org"}
             or (host in {"nature.com", "www.nature.com", "link.springer.com", "www.sciencedirect.com",
@@ -277,13 +302,20 @@ def _key(author: str, title: str, year: str | None) -> str:
     words = ([first[-1]] if first else []) + title.split()
     stop = {"the", "an", "a", "pdf", "item", "of", "in", "on", "how", "key", "however",
             "therefore", "data", "assess", "temporarily", "template", "paper", "report"}
+    stop.update({"is", "generative", "analyzing", "analysing", "are", "was", "with",
+                 "for", "and", "versus", "to"})
+    tokens = []
     for word in words:
         word = unicodedata.normalize("NFKD", word).encode("ascii", "ignore").decode()
         token = re.sub("[^a-z0-9]", "", word.lower())
         if (token and token[0].isalpha() and token not in stop
                 and not re.fullmatch(r"[a-z]{2,7}\d{2,}", token)):
-            return token + ("_" + year if year else "")
-    return "source" + ("_" + year if year else "")
+            tokens.append(token)
+            if first or len(tokens) == 2:
+                break
+    if len(tokens) == 1 and not year and not first:
+        tokens.append("reference")
+    return "_".join((tokens or ["untitled", "reference"]) + ([year] if year else []))
 
 
 def bibtex_entry(source: dict, used_keys: set[str] | None = None) -> str:
@@ -314,8 +346,12 @@ def bibtex_entry(source: dict, used_keys: set[str] | None = None) -> str:
         fields["institution"] = _tex(meta["institution"])
     if meta.get("publisher"):
         fields["publisher"] = _tex(meta["publisher"])
-    if meta.get("venue") and kind != "article":
-        fields["booktitle" if kind == "inproceedings" else "howpublished"] = _tex(meta["venue"])
+    if kind == "inproceedings":
+        venue = meta.get("venue") or meta.get("journal")
+        if venue:
+            fields["booktitle"] = _tex(venue)
+    elif meta.get("venue") and kind != "article":
+        fields["howpublished"] = _tex(meta["venue"])
     doi = source_doi(row)
     if doi:
         fields["doi"] = doi

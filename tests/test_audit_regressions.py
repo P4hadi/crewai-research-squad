@@ -325,7 +325,7 @@ def test_identifier_and_filename_priority():
 def test_thesis_report_and_unidentified_types(kind, entry):
     bib = main.bibtex_entry({"url": "https://repository.example.edu/etd/554", "title": "The Effects of AI",
                              "type": kind, "institution": "Example University"})
-    assert bib.startswith("@" + entry + "{effects,")
+    assert bib.startswith("@" + entry + "{effects_ai,")
     assert "year =" not in bib
     if entry.endswith("thesis"):
         assert "school = {Example University}" in bib
@@ -377,7 +377,7 @@ def test_arxiv_and_springer_citations():
     article = main.bibtex_entry({"title": "Workplace Policy", "url": "https://link.springer.com/article/10.1007/s12345-024-12345-6"})
     assert article.startswith("@article{") and "doi = {10.1007/s12345-024-12345-6}" in article
     preprint = main.bibtex_entry({"title": "A Survey of Robotics", "url": "https://arxiv.org/abs/2605.01268"})
-    assert preprint.startswith("@misc{survey_2026,") and "eprint = {2605.01268}" in preprint
+    assert preprint.startswith("@misc{survey_robotics_2026,") and "eprint = {2605.01268}" in preprint
 
 
 def test_clean_titles_preserve_acronyms_and_numbered_studies():

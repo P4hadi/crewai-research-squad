@@ -58,9 +58,11 @@ def curate(candidates: list[dict], limit: int) -> list[dict]:
         if previous is None or priority(source) < priority(previous):
             distinct[domain] = source
     ranked = list(distinct.values())
-    strong = sorted((item for item in ranked if authority_rank(item["url"], item.get("title")) <= 2),
-                    key=priority)
-    # Secondary publications can cover a shortfall, but never fill spare slots.
-    secondary = [item for item in ranked if authority_rank(item["url"], item.get("title")) > 2]
+    # A failed probe cannot satisfy the healthy institutional minimum.
+    strong = sorted((row for row in ranked if row.get("link_status", "ok") == "ok"
+                     and authority_rank(row["url"], row.get("title")) <= 2), key=priority)
+    # Reachable secondary sources beat transient mirrors when covering a shortfall.
+    primary_urls = {row["url"] for row in strong}
+    secondary = sorted((row for row in ranked if row["url"] not in primary_urls), key=priority)
     shortfall = max(0, MIN_SOURCES - len(strong))
     return (strong + secondary[:shortfall])[:min(limit, MAX_SOURCES)]

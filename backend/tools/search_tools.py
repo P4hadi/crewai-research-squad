@@ -19,7 +19,7 @@ from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit
 
 from .bibliography import (
     arxiv_identifier, arxiv_metadata, citation_metadata, crossref_metadata, display_title,
-    linked_metadata, source_doi,
+    linked_metadata, source_doi, publication_year,
 )
 from crewai.tools import tool
 import requests
@@ -100,6 +100,8 @@ def authority_rank(url: str, title: str = "") -> int:
             or (not matches_domain(host, INSTITUTIONAL_DOMAINS)
                 and re.search(r"/[a-z]{2}-[a-z]{2}/[^?#]*(?:statistics|stats)\b", parsed.path, re.I))):
         return 4
+    if host.endswith((".edu", ".ac.uk")) and re.search(r"/blogs?(?:/|$)", parsed.path, re.I):
+        return 2
     if matches_domain(host, {"academia.edu", "researchgate.net", "thewrap.com", "variety.com",
                              "mashable.com", "businessinsider.com"}):
         return 3
@@ -107,6 +109,11 @@ def authority_rank(url: str, title: str = "") -> int:
             or re.match(r"^\s*\d{2,}\+?\s+.{0,70}\bstatistics\b", title or "", re.I)):
         return 3
     if matches_domain(host, INSTITUTIONAL_DOMAINS):
+        return 1
+    if host == "axi.lims.ac.uk" and parsed.path.startswith("/paper/"):
+        return 1
+    if ("/article/" in parsed.path
+            and matches_domain(host, {"springer.com", "sciencedirect.com", "cspub-ijcisim.org"})):
         return 1
     if matches_domain(host, RESEARCH_DOMAINS):
         return 2
@@ -132,10 +139,43 @@ _FOOTER = re.compile(
 )
 
 
+def grounded_excerpt(summary: str, snippet: str, year: str | None) -> str:
+    """Keep study results ahead of secondary mentions within one approved snapshot."""
+    limit = WRITER_SNIPPET_CHARS
+    snippet = clean_snippet(snippet)
+    if not isinstance(summary, str) or not summary.strip():
+        return snippet[:limit]
+    plain = BeautifulSoup(summary, "html.parser").get_text(" ", strip=True) if "<" in summary else summary
+    abstract = " ".join(clean_snippet(plain).split())
+    abstract = re.sub(r"(?i)^abstract\b[\s:.-]*", "", abstract)
+    abstract = re.split(r"(?i)\b(?:related work|references)\s*:", abstract, maxsplit=1)[0].strip()
+    if not abstract:
+        return snippet[:limit]
+    label = f"[Primary Abstract | Year: {year or 'unknown'}] "
+    budget = limit - len(label)
+    if len(abstract) > budget:
+        # Structured abstracts often put the actual endpoint in the final sentences.
+        result = re.search(r"(?i)\b(?:results|findings|conclusions?)\s*:|\b(?:phase|stage)\s+(?:2|II)\s+"
+                           r"(?:revealed|found|showed|indicated)|\b(?:no significant|no clear evidence)\b", abstract)
+        start = result.start() if result else max(budget // 3, len(abstract) - budget * 2 // 3)
+        tail = abstract[start:]
+        if len(tail) > budget - 80:
+            tail = tail[:budget // 2] + " [...] " + tail[-budget // 3:]
+        abstract = abstract[:budget - len(tail) - 7].rsplit(" ", 1)[0] + " [...] " + tail
+    primary = label + abstract
+    if snippet and snippet not in abstract and len(primary) + 45 < limit:
+        primary += "\n[Search excerpt] " + snippet
+    return primary[:limit].rstrip()
+
+
 def clean_snippet(text: str) -> str:
     """Remove recurring PDF page furniture before selecting evidence."""
+    text = re.split(
+        r"(?i)(?:^|\s)#{1,6}\s+[^\n]{1,200}(?=\s+\d{1,3}%\s*match\b)"
+        r"|\b(?:recommended (?:papers|articles)|related (?:papers|articles)|similar papers|people also read|readers also viewed|you may also like)\b"
+        r"|(?<!\d)\d{1,3}(?:\.\d+)?\s*%\s*match\b", text or "", maxsplit=1)[0]
     lines = []
-    for line in (text or "").splitlines():
+    for line in text.splitlines():
         line = re.sub(r"(?i)^\s*(?:page\s+)?\d{1,4}\s*[-|]\s+(?=[A-Za-z])", "", line)
         if re.match(r"(?i)^\s*(?:citation:|cite this article|how to cite|copyright\b)", line):
             continue
@@ -389,6 +429,8 @@ def _page_metadata(data: bytes) -> dict | None:
     tags = {}
     for tag in soup.find_all("meta", content=True):
         key = str(tag.get("name") or tag.get("property") or "").lower()
+        if key in ("description", "og:description") and tag["content"].strip():
+            tags.setdefault("description", tag["content"])
         if key.startswith(("citation_", "dc.", "article:", "og:", "prism.")):
             tags.setdefault(key, []).append(tag["content"])
     # Fall back to the HTML title only if no structured title was supplied.
@@ -396,7 +438,16 @@ def _page_metadata(data: bytes) -> dict | None:
         value = soup.title.get_text(" ", strip=True)
         if value and not re.search(r"(?i)just a moment|access denied|robot check|captcha|please wait|sign in", value):
             tags["dc.title"] = value
-    return {**structured, **citation_metadata(tags)}
+    result = {**structured, **citation_metadata(tags)}
+    academic = (result.get("doi") or result.get("journal") or tags.get("citation_title")
+                or tags.get("citation_author") or result.get("type") == "article")
+    if not result.get("abstract"):
+        section = soup.select_one("section.abstract, div.abstract, [role=doc-abstract], #Abs1-content")
+        if section:
+            result["abstract"] = section.get_text(" ", strip=True)
+        elif tags.get("description") and (academic or tags.get("citation_publication_date")):
+            result["abstract"] = tags["description"]
+    return result
 
 
 def first_page_metadata(data: bytes) -> dict:
@@ -424,7 +475,9 @@ def first_page_metadata(data: bytes) -> dict:
 
 def pdf_heading_metadata(lines: list[str], sizes: list[float] | None = None) -> dict:
     """Skip cover labels and issue headers. Stop before body text and references."""
-    tags = {}
+    match = re.search(r"(?ims)^\s*abstract\b[\s.:\u2014-]*(.+?)(?=\n\s*(?:key\s*words?|index terms|"
+                      r"(?:1\.?|I\.?)?\s*introduction|related work|references)\b|\Z)", "\n".join(lines))
+    tags = {"abstract": match[1].strip()} if match else {}
     dangling = re.compile(r"(?i)\b(?:is|are|was|were|of|in|for|to|with|and|the|on)$|:$")
     for index, line in enumerate(lines[:40]):
         line = display_title(line.strip())
@@ -507,7 +560,8 @@ async def _probe(session, url: str) -> tuple[str, dict]:
     """Follow each redirect manually to apply the same address policy at every hop."""
     current = url
     method = "HEAD"
-    pdf = urlsplit(url).path.lower().endswith(".pdf")
+    path = urlsplit(url).path.lower()
+    pdf = path.endswith(".pdf") or "/article/download/" in path
     try:
         for _ in range(7):
             parsed = urlsplit(current)
@@ -577,12 +631,34 @@ async def check_candidates(candidates: list[dict], audit: dict | None = None) ->
         return []
     slots = asyncio.Semaphore(10)
 
+    async def fetch_metadata(doi, arxiv):
+        async with slots:
+            try:
+                return await asyncio.wait_for(_lookup(session, doi, arxiv), timeout=3)
+            except asyncio.TimeoutError:
+                return {}
+
     async def inspect(item):
         async with slots:
             try:
                 status, tags = await asyncio.wait_for(_probe(session, item["url"]), timeout=4.5)
             except asyncio.TimeoutError:
                 status, tags = "unreachable_transient", {}
+        # OJS uses a stable article ID followed by file-specific download IDs.
+        landing = re.sub(r"(/article/)download/(\d+)(?:/[^?#]*)?(?:[?#].*)?$", r"\1view/\2", item["url"])
+        if landing != item["url"]:
+            async with slots:
+                try:
+                    state, page = await asyncio.wait_for(_probe(session, landing), timeout=4.5)
+                except asyncio.TimeoutError:
+                    state = None
+            if (state == "ok" and page.get("title")
+                    and (page.get("doi") or page.get("author") or page.get("journal"))
+                    and not (tags.get("doi") and page.get("doi") and tags["doi"] != page["doi"])):
+                tags.update(page)
+                if status != "ok":
+                    item["url"] = landing
+                    status = "ok"
         if audit is not None:
             audit["dropped_dead" if status == "dead" else status] += 1
         item["link_status"] = status
@@ -590,19 +666,27 @@ async def check_candidates(candidates: list[dict], audit: dict | None = None) ->
             return None
         metadata = {**citation_metadata(item), **(item.get("citation_metadata") or {}), **tags}
         record = {**item, **metadata}
+        record["snippet"] = clean_snippet(record.get("snippet"))
         doi = source_doi(record)
         if doi:
             metadata["doi"] = doi
         arxiv = arxiv_identifier(record)
-        required = ("publication_date", "author", "title") if arxiv and not doi else (
-            "publication_date", "author", "journal")
-        if (doi or arxiv) and not all(metadata.get(k) for k in required):
-            async with slots:
-                try:
-                    extra = await asyncio.wait_for(_lookup(session, doi, arxiv), timeout=3)
-                except asyncio.TimeoutError:
-                    extra = {}
-            metadata.update(extra)
+        if arxiv:
+            metadata["arxiv_id"] = arxiv
+            if not all(metadata.get(k) for k in ("abstract", "author", "title", "publication_date", "venue")):
+                entry = await fetch_metadata(None, arxiv)
+                metadata.update({k: v for k, v in entry.items() if v})
+        doi = metadata.get("doi")
+        if doi and not doi.lower().startswith("10.48550/arxiv.") and (
+                not metadata.get("abstract") or not metadata.get("publication_date")
+                or not metadata.get("author") or not (metadata.get("venue") or metadata.get("journal"))):
+            registered = await fetch_metadata(doi, None)
+            metadata.update({k: v for k, v in registered.items() if v})
+        summary = metadata.pop("abstract", "")
+        year = publication_year({**record, **metadata})
+        item["snippet"] = grounded_excerpt(summary, record["snippet"], year)
+        if arxiv:
+            item["publication_ids"] = set(item.get("publication_ids", ())) | {f"arxiv:{arxiv}"}
         suggested = metadata.pop("title", "")
         # Avoid replacing a good search headline with a broken PDF label or navigation text.
         title = clean_title(suggested, "") if suggested else ""
@@ -788,6 +872,8 @@ def _apify_scrape(url: str) -> str:
 
 def enrich_snippet(url: str, query: str, original: str) -> str:
     """Distill only useful page content. A worker never mutates the registry."""
+    if original.startswith("[Primary Abstract"):
+        return original
     page = _apify_scrape(url)
     if not page or len(page) <= len(original):
         return original
