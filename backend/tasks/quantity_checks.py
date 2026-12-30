@@ -3,8 +3,10 @@ from dataclasses import dataclass
 from decimal import Decimal
 import re
 
+from backend.tools.sentences import split_sentences
+
 _CITE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
-_END = re.compile(r"(?<!\bRs\.)(?<!\bDr\.)(?<!\be\.g\.)(?<=[.!?])\s+(?!\[\d)")
+_CI_LEVEL = re.compile(r"\b(?:90|95|99)\s*%\s*(?:CI\b|confidence intervals?\b)", re.I)
 _SCALE = {"thousand": 1000, "k": 1000, "lakh": 10**5, "million": 10**6,
           "m": 10**6, "crore": 10**7, "billion": 10**9, "b": 10**9,
           "trillion": 10**12, "t": 10**12, "lakh crore": 10**12}
@@ -46,6 +48,8 @@ class Measure:
 
 def _measures(text):
     cleaned = _CITE.sub(lambda m: " " * len(m[0]), text)
+    # The confidence level describes the interval, not a study endpoint.
+    cleaned = _CI_LEVEL.sub(lambda m: " " * len(m[0]), cleaned)
     # Suppress day/month components as separate measurements, retaining the year.
     cleaned = _ISO.sub(lambda m: m["year"] + " " * (len(m[0]) - 4), cleaned)
     day_positions = {m.start(part) for m in _DAY.finditer(cleaned)
@@ -334,7 +338,7 @@ def _study_flags(body, evidence, years):
                 scope = next((j for j, h in enumerate(cells) if re.search(r"(?i)\bscope\b", h)), -1)
                 metric = next((j for j, h in enumerate(cells) if re.search(r"(?i)\b(?:outcomes?|metrics?|results?|findings?)\b", h)), 1)
                 continue
-            for sentence in ([line] if table else _END.split(line)):
+            for sentence in ([line] if table else split_sentences(line)):
                 ids = {int(n) for group in _CITE.findall(sentence) for n in group.split(",")} & evidence.keys()
                 if not ids:
                     continue
@@ -373,7 +377,7 @@ def quantity_flags(body: str, evidence: dict) -> list[dict]:
     """Flag possible discrepancies. No provider, filesystem or model dependencies."""
     # Publication dates label the citation, not the measurement period.
     marker = re.compile(r"^\[Primary Abstract \| Year: (?:\d{4}|unknown)\]\s*")
-    passages = {i: [part for part in _END.split(marker.sub("", row["excerpt"])) if part.strip()]
+    passages = {i: [part for part in split_sentences(marker.sub("", row["excerpt"])) if part.strip()]
                 for i, row in evidence.items()}
     numbers = {i: [v for part in parts for v in _measures(part)] for i, parts in passages.items()}
     years = {i: year for i, row in evidence.items() if (year := _year(row))}
@@ -389,7 +393,7 @@ def quantity_flags(body: str, evidence: dict) -> list[dict]:
             header = []
         elif not header:
             header = line.strip().strip("|").split("|")
-        sentences = [line] if table else _END.split(line)
+        sentences = [line] if table else split_sentences(line)
         for sentence in sentences:
             ids = sorted({int(n) for group in _CITE.findall(sentence) for n in group.split(",")} & evidence.keys())
             if not ids:
@@ -412,6 +416,20 @@ def quantity_flags(body: str, evidence: dict) -> list[dict]:
                     if _OBSERVATIONAL.search(excerpt) and not _EXPERIMENT.search(excerpt):
                         flag("causal_overclaim", i, excerpt,
                              "Observational or conceptual evidence alone cannot establish causality.")
+
+            if re.search(r"(?i)\b(?:statistically\s+)?significant(?:ly)?\b", sentence) and not re.search(
+                    r"(?i)\b(?:not\s+(?:statistically\s+)?significant|no significant|non[- ]significant|"
+                    r"without (?:a )?(?:statistically )?significant)\b", sentence):
+                excerpts = [evidence[i]["excerpt"] for i in ids]
+                negative = re.compile(r"(?i)\b(?:not statistically significant|no significant difference|non[- ]significant)\b")
+                # Mixed endpoints need semantic review; do not transfer one endpoint's null result
+                # onto another endpoint whose significance the source explicitly confirms.
+                positive = re.compile(r"(?i)(?<!not )\bstatistically significant\b|\bp\s*<\s*0\.0[0-4]\d*")
+                for i, excerpt in zip(ids, excerpts):
+                    without_nulls = negative.sub("", excerpt)
+                    if negative.search(excerpt) and not positive.search(without_nulls):
+                        flag("significance_overclaim", i, excerpt,
+                             "Draft claims significance but the cited excerpt explicitly reports a non-significant result.")
 
             measures = list(_measures(sentence))
             forecasts = []

@@ -259,6 +259,16 @@ class ResearchCrewTasks:
         Report primary null or contrary findings alongside secondary gains and in the
         conclusion, including differences between phases. Never infer equivalence from
         nonsignificance. Never use instruction examples as source facts.
+        Use "significantly" or "statistically significant" only if the cited excerpt
+        explicitly reports significance (p < 0.05 or a source-reported non-overlapping
+        confidence-interval comparison); otherwise describe the point estimates without
+        significance language. Explicitly state any reported non-significant difference.
+        Preserve exact multi-tier category labels: "some or high concern" does not
+        mean "high risk of bias"; 13 some plus 4 high is not 17 high.
+        Background disease or event prevalence is not a model's Measured outcome.
+        Use evaluated performance metrics (sensitivity, specificity, AUC), or omit the row.
+        Distinguish professional guidance ("recommends", "suggests") from a universal
+        mandate ("requires", "mandates"); preserve the authority and applicability.
         """
         return Task(
             description=self.report_config["report_writing_task"]["description"]

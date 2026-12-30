@@ -51,9 +51,10 @@ def source_doi(source: dict) -> str | None:
         if match:
             return re.sub(r"(?i)\.pdf$", "", match[0].rstrip(".,;:"))
     if url.hostname in {"www.nature.com", "nature.com"}:
-        nature = re.fullmatch(r"/articles/(s41599-\d{3}-\d+-[a-z0-9])(?:\.pdf)?/?", path, re.I)
+        nature = re.fullmatch(r"/articles/(s\d{5}-\d{3}-\d+-[a-z0-9])(?:\.pdf)?/?", path, re.I)
         if nature:
-            return "10.1057/" + nature[1]
+            prefix = "10.1057/" if nature[1].lower().startswith("s41599-") else "10.1038/"
+            return prefix + nature[1]
     return None
 
 
@@ -97,7 +98,9 @@ def publication_year(source: dict) -> str | None:
     # An upload folder can postdate the publication by years.
     filename = unquote(url.path.rsplit("/", 1)[-1])
     match = re.search(r"(?i)(?:^|[-_ ])" + year + r"(?:[-_ ][a-z0-9]+)*\.pdf$", filename)
-    if match and re.search(r"(?i)(?:^|[-_ ])(?:et[-_ ]al|paper|report|preprint)(?=[-_. ])", filename):
+    if match and (re.search(r"(?i)(?:^|[-_ ])(?:et[-_ ]al|paper|report|preprint)(?=[-_. ])", filename)
+                  or (re.search(r"[-_]" + year + r"\.pdf$", filename, re.I)
+                      and not re.search(r"(?i)(?:^|[-_])(?:for|by)[-_]" + year + r"\.pdf$", filename))):
         return match[1]
     doi = source_doi(source)
     nature = re.fullmatch(r"10\.10(?:38|57)/s\d{5}-(\d{3})-\d+-[a-z0-9]", doi or "", re.I)
