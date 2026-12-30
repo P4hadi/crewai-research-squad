@@ -229,7 +229,7 @@ class ResearchCrewTasks:
     def report_writing_task(
         self,
         agent: Agent,
-        output_file_path: str,
+        output_file_path: str | None,
         source_count: int | None = None,
     ) -> Task:
         previous_rejection = None
@@ -269,6 +269,10 @@ class ResearchCrewTasks:
         Use evaluated performance metrics (sensitivity, specificity, AUC), or omit the row.
         Distinguish professional guidance ("recommends", "suggests") from a universal
         mandate ("requires", "mandates"); preserve the authority and applicability.
+        Explicitly label stochastic optimization and simulation results as "modeled",
+        "simulated", or "projected". Historical input measurements do not make model
+        outputs "observed" results or an "empirical field deployment". Reserve those
+        descriptions for documented measurements of actual field outcomes.
         """
         return Task(
             description=self.report_config["report_writing_task"]["description"]

@@ -35,6 +35,8 @@ from backend.tools.search_tools import (
     authority_tier,
     authority_rank,
     check_candidates,
+    BACKFILL_DOMAINS,
+    weak_empirical_source,
     clean_title as _clean_title,
     clean_snippet,
     LAST_RESORT_DOMAINS,
@@ -49,6 +51,7 @@ from backend.tools.search_tools import (
 from datetime import datetime, timezone
 from .tools.bibliography import bibtex_entry, lead_author, publication_year
 import subprocess
+import tempfile
 from .models import SessionCreate, SourceResponse, SourceApprove, SessionStatus
 from .tasks.crew_tasks import NUMERIC_CITATION, citation_ids, prose_word_count
 from .tools.publications import curate
@@ -119,7 +122,7 @@ def compact_citations(body: str, sources: list[dict], verification: dict) -> tup
             remapped = [str(mapping[n]) for n in numbers if n in mapping]
             return match[1] + ("[" + ", ".join(remapped) + "]" if remapped else "(not cited)")
         if "issue" in claim:
-            claim["issue"] = re.sub(r"(?i)(\b(?:source|reference)\s+)\[(\d+(?:\s*,\s*\d+)*)\]",
+            claim["issue"] = re.sub(r"(?i)(\b(?:source|reference|for|in|from)\s+)\[(\d+(?:\s*,\s*\d+)*)\]",
                                     remap_issue, claim["issue"])
     cited = [dict(sources[old - 1], citation_num=new) for old, new in mapping.items()]
     return body, cited
@@ -190,7 +193,7 @@ def _doi_to_url(block: str) -> str:
     return ""
 
 
-def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: set | None = None) -> list[Source]:
+def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: set | None = None, *, topic: str = "") -> list[Source]:
     excluded_urls = excluded_urls or set()
     verified = search_pool()
     sources = []
@@ -250,7 +253,7 @@ def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: se
         Source(session_id=session_id, title=item["title"], url=item["url"],
                snippet=item["snippet"], publication_year=publication_year({**item, **item["citation_metadata"]}),
                link_status=item["link_status"], citation_metadata=item["citation_metadata"], status="pending")
-        for item in curate(sources, TARGET_SOURCES)
+        for item in curate(sources, TARGET_SOURCES, topic)
     ]
 
 
@@ -268,41 +271,90 @@ def _curation_summary(audit: dict, ranked: list[dict], selected: set[str]) -> di
     }
 
 
+def topic_pillars(topic: str) -> list[str]:
+    """Recognize explicit colon-separated lists without inventing topic categories."""
+    if ":" not in topic:
+        return []
+    tail = topic.split(":", 1)[1]
+    parts = [re.sub(r"^and\s+", "", p.strip(), flags=re.I).strip(" .")
+             for p in re.split(r",|;|\s+and\s+", tail)]
+    parts = list(dict.fromkeys(p for p in parts if len(p) >= 3))
+    return parts[:4] if len(parts) >= 2 else []
+
+
+def _pillar_supported(pillar: str, sources: list[dict]) -> bool:
+    terms = {w.casefold().removesuffix("s") for w in re.findall(r"\w+", pillar)
+             if len(w) > 2 and w.casefold() not in {"the", "and", "for", "with"}}
+    if not terms:
+        return True
+    for source in sources:
+        words = {w.casefold().removesuffix("s") for w in re.findall(
+            r"\w+", (source.get("title") or "") + " " + (source.get("snippet") or ""))}
+        if len(terms & words) >= max(1, (len(terms) * 2 + 2) // 3):
+            return True
+    return False
+
+
 async def _check_with_backfill(topic: str, ranked: list[dict], audit: dict | None) -> list[dict]:
-    """Make one extra search only if verified, distinct institutional evidence is scarce."""
-    checked = await check_candidates(ranked, audit)
+    """Bounded institutional backfill for a source shortfall or missing explicit pillars."""
+    eligible = [row for row in ranked if not weak_empirical_source(row, topic)]
+    checked = await check_candidates(eligible, audit)
+    before_filter = len(checked)
+    checked = [row for row in checked if not weak_empirical_source(row, topic)]
+    rejected = len(ranked) - len(eligible) + before_filter - len(checked)
     primary = [row for row in checked if row.get("link_status") == "ok"
                and authority_rank(row["url"], row.get("title")) <= 2]
+    before = len(curate(primary, MAX_SOURCES, topic))
+    missing = [pillar for pillar in topic_pillars(topic) if not _pillar_supported(pillar, primary)]
     if audit is not None:
-        audit["backfill_query_yield"] = 0
-        audit["backfill_query_ran"] = False
-    before = len(curate(primary, 5))
-    if before >= 5:
+        audit.update(backfill_query_yield=0, backfill_query_ran=False, backfill_query_count=0,
+                     rejected_weak=rejected, pillar_backfill_queries=0)
+    if before >= MIN_SOURCES and not missing:
         return checked
 
-    query = f"{topic[:280]} primary study empirical results (site:edu OR site:gov OR site:ac.uk OR site:nature.com)"
-    if audit is not None:
-        audit["backfill_query_ran"] = True
-    results = await asyncio.to_thread(search_tavily_results, query)
+    # One query per missing pillar (up to four), otherwise one general institutional query.
+    # Domain restrictions are structured API fields so long site: OR lists cannot truncate queries.
+    requests = missing or [""]
     seen = {row["url"] for row in ranked}
-    extra = []
-    for row in results:
-        url = row["url"]
-        if url not in seen and authority_rank(url, row.get("title")) <= 2:
-            extra.append(row)
-            seen.add(url)
-    if extra:
-        counts = {}
-        additions = await check_candidates(extra, counts)
-        checked.extend(additions)
-        ranked.extend(extra)
+    root = topic.split(":", 1)[0]
+    for pillar in requests:
+        context = f"{root}: {pillar}" if pillar else topic
+        query = f"{context[:280]} primary study empirical results official institutional data"
         if audit is not None:
-            # Net distinct, usable studies after publication and publisher deduplication.
-            healthy = [item for item in additions if item.get("link_status") == "ok"]
-            audit["backfill_query_yield"] = max(0, len(curate(primary + healthy, 10)) - before)
-            for key, value in counts.items():
-                audit[key] = audit.get(key, 0) + value
-    return checked
+            audit["backfill_query_ran"] = True
+            audit["backfill_query_count"] += 1
+            audit["pillar_backfill_queries"] += bool(pillar)
+        results = await asyncio.to_thread(search_tavily_results, query, include_domains=BACKFILL_DOMAINS)
+        extra = []
+        for row in results:
+            url = row["url"]
+            if (url not in seen and authority_rank(url, row.get("title")) <= 2
+                    and not weak_empirical_source(row, topic)):
+                extra.append(row)
+                seen.add(url)
+        if extra:
+            counts = {}
+            additions = await check_candidates(extra, counts)
+            checked.extend(additions)
+            ranked.extend(extra)
+            if audit is not None:
+                for key, value in counts.items():
+                    audit[key] = audit.get(key, 0) + value
+    if audit is not None:
+        healthy = [row for row in checked if row.get("link_status") == "ok"
+                   and authority_rank(row["url"], row.get("title")) <= 2]
+        audit["backfill_query_yield"] = max(0, len(curate(healthy, MAX_SOURCES, topic)) - before)
+    # Keep explicit pillar representatives ahead of redundant candidates so a full
+    # ten-source pool does not discard the new evidence merely because it arrived last.
+    representatives = []
+    for pillar in topic_pillars(topic):
+        representative = next((row for row in checked if row.get("link_status") == "ok"
+                               and authority_rank(row["url"], row.get("title")) <= 2
+                               and not weak_empirical_source(row, topic)
+                               and _pillar_supported(pillar, [row])), None)
+        if representative is not None and representative not in representatives:
+            representatives.append(representative)
+    return representatives + [row for row in checked if row not in representatives]
 
 
 async def run_research_phase_task(session_id: int, topic: str):
@@ -314,7 +366,7 @@ async def run_research_phase_task(session_id: int, topic: str):
                 # â”€â”€ Token-Saver Mode Phase 1: 1 Planner LLM call + deterministic Python â”€â”€â”€â”€â”€â”€
                 with apify_session():
                     result_str = await _run_research_phase_token_saver(topic, audit)
-                    sources = parse_dossier_to_sources(session_id, result_str, excluded_urls=EXCLUDED_SEARCH_URLS)
+                    sources = parse_dossier_to_sources(session_id, result_str, excluded_urls=EXCLUDED_SEARCH_URLS, topic=topic)
             else:
                 crew = HierarchicalResearchCrew(Path(__file__).resolve().parent.parent)
                 with apify_session():
@@ -326,7 +378,7 @@ async def run_research_phase_task(session_id: int, topic: str):
                     checked = await _check_with_backfill(topic, pool_rows, audit)
                     pool.clear()
                     pool.update((row["url"], row) for row in checked)
-                    sources = parse_dossier_to_sources(session_id, str(result), excluded_urls=EXCLUDED_SEARCH_URLS)
+                    sources = parse_dossier_to_sources(session_id, str(result), excluded_urls=EXCLUDED_SEARCH_URLS, topic=topic)
 
                     audit.update(_curation_summary(audit, pool_rows, {s.url for s in sources}))
 
@@ -405,7 +457,7 @@ async def _run_research_phase_token_saver(topic: str, audit: dict | None = None)
     ranked = candidates
     candidates = await _check_with_backfill(topic, ranked, audit)
     # Collapse mirrors before spending crawl slots or applying the publisher cap.
-    top_sources = curate(candidates, TARGET_SOURCES)
+    top_sources = curate(candidates, TARGET_SOURCES, topic)
 
     if os.getenv("APIFY_API_TOKEN", "").strip():
         # Dispatch one page at a time so a 402 can prevent the next paid run.
@@ -414,7 +466,7 @@ async def _run_research_phase_token_saver(topic: str, audit: dict | None = None)
             await _enrich_source(source)
 
         # Enrichment can reveal a shared DOI. Refill from the original pool.
-        top_sources = curate(top_sources + candidates, TARGET_SOURCES)
+        top_sources = curate(top_sources + candidates, TARGET_SOURCES, topic)
 
     if audit is not None:
         audit.update(_curation_summary(audit, ranked, {item["url"] for item in top_sources}))
@@ -513,7 +565,9 @@ def _parse_planner_queries(raw: str, topic: str) -> list[str]:
             deduped.append(q)
     reserved = [f"{topic} primary study technical paper", f"{topic} official institutional release data"]
     reserved_terms = {q.casefold() for q in reserved}
-    return [q for q in deduped if q.casefold() not in reserved_terms][:3] + reserved
+    pillars = [f"{topic.split(':', 1)[0]} {pillar} primary empirical data" for pillar in topic_pillars(topic)]
+    available = pillars + [q for q in deduped if q.casefold() not in reserved_terms]
+    return list(dict.fromkeys(available))[:3] + reserved
 
 
 GROQ_EVIDENCE_TOKENS = 2300
@@ -583,6 +637,28 @@ def build_commit() -> str | None:
 BUILD_COMMIT = build_commit()
 
 
+def save_final_artifacts(output_file: Path, report: str, sources: list[dict]) -> None:
+    """Stage complete UTF-8 artifacts, then atomically replace each destination."""
+    used_keys = set()
+    bibliography = "\n\n".join(bibtex_entry(source, used_keys) for source in sources)
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    staged = []
+    try:
+        for destination, content in ((output_file, report), (output_file.with_suffix(".bib"), bibliography)):
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="",
+                                             dir=destination.parent, prefix=f".{destination.name}.",
+                                             delete=False) as temporary:
+                staged.append((Path(temporary.name), destination))
+                temporary.write(content)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+        for temporary, destination in staged:
+            os.replace(temporary, destination)
+    finally:
+        for temporary, _ in staged:
+            temporary.unlink(missing_ok=True)
+
+
 async def run_writing_phase_task(session_id: int, topic: str, approved_sources_data: list, special_instructions: str | None = None):
     async with AsyncSessionLocal() as db:
         try:
@@ -606,7 +682,7 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
 
             def write_report(model: str) -> str:
                 draft = crew.run_writing_phase(
-                    topic, writer_evidence(citable_sources, model), output_file, special_instructions,
+                    topic, writer_evidence(citable_sources, model), None, special_instructions,
                     source_count=len(citable_sources), model=model,
                 )
                 if isinstance(draft, str):
@@ -662,23 +738,10 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
 
                 final_content = clean_body + "\n" + "\n".join(ref_lines) + "\n"
 
-                # Best-effort write to output file â€” a failure here must NOT fail the session.
-                try:
-                    with open(output_file, "w", encoding="utf-8") as f:
-                        f.write(final_content)
-                except Exception as e:
-                    logger.error(f"Could not write output file for session {session_id}: {e}")
+                # Only Python writes report artifacts, after repair and final citation compaction.
+                # A failed export cannot silently produce a "completed" session with stale files.
+                save_final_artifacts(Path(output_file), final_content, citable_sources)
 
-                # NEW: Generate BibTeX file for the approved sources (best-effort)
-                try:
-                    bib_file = str(Path(output_file).with_suffix(".bib"))
-                    used_keys = set()
-                    bib_entries = [bibtex_entry(source, used_keys) for source in citable_sources]
-                    if bib_entries:
-                        with open(bib_file, "w", encoding="utf-8") as f:
-                            f.write("\n\n".join(bib_entries))
-                except Exception as e:
-                    logger.error(f"Could not write BibTeX file for session {session_id}: {e}")
             else:
                 raise ValueError("Writer returned no report for this session")
 

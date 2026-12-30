@@ -9,6 +9,7 @@ import logging
 import re
 
 import aiohttp
+import tldextract
 from bs4 import BeautifulSoup
 
 from contextlib import contextmanager
@@ -19,7 +20,7 @@ from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit
 
 from .bibliography import (
     arxiv_identifier, arxiv_metadata, citation_metadata, crossref_metadata, display_title,
-    linked_metadata, source_doi, publication_year,
+    linked_metadata, source_doi, publication_year, crossref_title_metadata,
 )
 from .sentences import split_sentences
 from crewai.tools import tool
@@ -46,6 +47,7 @@ DEFAULT_BLOCKED_DOMAINS = LAST_RESORT_DOMAINS | {
 }
 
 INSTITUTIONAL_DOMAINS = {
+    "iea.org", "irena.org", "who.int", "rand.org", "nrel.gov", "eia.gov", "energy.gov",
     "pewresearch.org", "arxiv.org", "nature.com", "science.org", "ieee.org", "acm.org", "pubmed.ncbi.nlm.nih.gov",
     "pmc.ncbi.nlm.nih.gov", "ac.uk", "gov", "gov.in", "pib.gov.in", "nic.in", "gov.uk", "gov.au", "edu", "ac.in", "europa.eu", "isas.nus.edu.sg", "worldbank.org",
     "imf.org", "oecd.org", "unesco.org", "brookings.edu", "nasscom.in",
@@ -59,6 +61,35 @@ RESEARCH_DOMAINS = {
 def matches_domain(host: str, domains: set[str]) -> bool:
     host = host.casefold().rstrip(".")
     return any(host == d or host.endswith("." + d) for d in domains)
+
+
+
+# Use the library's bundled Public Suffix List; never fetch or cache it at runtime.
+_SUFFIXES = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None, include_psl_private_domains=True)
+BACKFILL_DOMAINS = (
+    "iea.org", "irena.org", "oecd.org", "worldbank.org", "imf.org", "who.int",
+    "nrel.gov", "eia.gov", "energy.gov", "pewresearch.org", "rand.org", "brookings.edu",
+    "nature.com", "sciencedirect.com", "springer.com", "ieee.org", "arxiv.org",
+    "pmc.ncbi.nlm.nih.gov",
+)
+
+
+def registrable_domain(url: str) -> str:
+    host = (urlsplit(url).hostname or "").casefold().rstrip(".")
+    parsed = _SUFFIXES(host)
+    return parsed.domain + "." + parsed.suffix if parsed.domain and parsed.suffix else host
+
+
+def weak_empirical_source(source: dict, topic: str = "") -> bool:
+    """Coding examples are useful for coding tasks, not independent empirical evidence."""
+    context = topic or source.get("query") or ""
+    if re.search(r"(?i)\b(?:python|programming|coding|software|code generation|source code|compiler|developer tooling|APIs?)\b", context):
+        return False
+    host = (urlsplit(source["url"]).hostname or "").casefold().rstrip(".")
+    if matches_domain(host, {"johal.in", "patsnap.com"}) or host.startswith("eureka."):
+        return True
+    return bool(re.search(r"(?i)\bprint\s*\(|\bdef\s+\w+\s*\(|\bimport\s+(?:pandas|numpy)\b",
+                          source.get("snippet") or ""))
 
 
 def blocked_url(url: str) -> bool:
@@ -607,6 +638,24 @@ async def _lookup(session, doi: str | None, arxiv: str | None) -> dict:
         return {}
 
 
+async def _lookup_title(session, title: str) -> dict:
+    """Fail-soft, bounded title search at a fixed Crossref endpoint."""
+    url = "https://api.crossref.org/works?rows=3&query.title=" + quote(title[:300], safe="")
+    try:
+        async with session.request("GET", url, allow_redirects=False,
+                                   headers={"Accept": "application/json"}) as response:
+            if response.status != 200:
+                return {}
+            try:
+                await response.content.readexactly(256 * 1024)
+                return {}
+            except asyncio.IncompleteReadError as exc:
+                return crossref_title_metadata(json.loads(exc.partial), title)
+    except (aiohttp.ClientError, OSError, ValueError, TypeError, KeyError, AttributeError,
+            IndexError, RecursionError):
+        return {}
+
+
 def _dns_status(error: socket.gaierror) -> str:
     return "unreachable_transient" if error.errno == socket.EAI_AGAIN else "dead"
 
@@ -737,6 +786,22 @@ async def check_candidates(candidates: list[dict], audit: dict | None = None) ->
                 or not metadata.get("author") or not (metadata.get("venue") or metadata.get("journal"))):
             registered = await fetch_metadata(doi, None)
             metadata.update({k: v for k, v in registered.items() if v})
+        title = clean_title(metadata.get("title") or item.get("title"), item["url"], record["snippet"])
+        host = (urlsplit(item["url"]).hostname or "").lower()
+        pdf = urlsplit(item["url"]).path.lower().endswith(".pdf")
+        institutional = matches_domain(host, {"edu", "ac.uk", "gov", "gov.in", "edu.au"})
+        if (pdf and (institutional or len(title.split()) >= 5)
+                and len(title.split()) >= 3
+                and (not publication_year({**record, **metadata}) or not metadata.get("doi"))):
+            async with slots:
+                try:
+                    registered = await asyncio.wait_for(_lookup_title(session, title), timeout=3)
+                except asyncio.TimeoutError:
+                    registered = {}
+            if registered:
+                # Reject a title result that contradicts an already identified DOI.
+                if not metadata.get("doi") or metadata["doi"].casefold() == registered.get("doi", "").casefold():
+                    metadata.update({k: v for k, v in registered.items() if v})
         summary = metadata.pop("abstract", "")
         year = publication_year({**record, **metadata})
         item["snippet"] = grounded_excerpt(summary, record["snippet"], year)
@@ -759,7 +824,7 @@ async def check_candidates(candidates: list[dict], audit: dict | None = None) ->
     return [row for row in checked if row is not None]
 
 
-def search_tavily_results(query: str, *, last_resort: bool = False) -> list[dict[str, str]]:
+def search_tavily_results(query: str, *, last_resort: bool = False, include_domains: tuple[str, ...] | None = None) -> list[dict[str, str]]:
     """Return structured results so ranking sees every URL before tool truncation."""
     api_key = os.getenv("TAVILY_API_KEY")
     if not api_key:
@@ -773,6 +838,8 @@ def search_tavily_results(query: str, *, last_resort: bool = False) -> list[dict
         "max_results": 10,
         "include_answer": False
     }
+    if include_domains:
+        payload["include_domains"] = list(include_domains)
     blocked = DEFAULT_BLOCKED_DOMAINS - LAST_RESORT_DOMAINS if last_resort else DEFAULT_BLOCKED_DOMAINS
     excluded_domains = blocked | EXCLUDED_SEARCH_DOMAINS
     if excluded_domains:

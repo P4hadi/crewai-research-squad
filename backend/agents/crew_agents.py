@@ -43,7 +43,7 @@ _TERMINAL_CODES = {"invalid_api_key", "authentication_error", "unsupported_param
                    "model_not_found", "model_decommissioned"}
 _SAFE_CODES = _TERMINAL_CODES | {
     "json_validate_failed", "json_generation_failed", "context_length_exceeded",
-    "rate_limit_exceeded", "invalid_request_error",
+    "rate_limit_exceeded", "invalid_request_error", "server_error",
     "invalid_json", "request_too_large", "tool_use_failed", "token_limit_exceeded",
 }
 INPUT_SIZE_ERRORS = {"context_length_exceeded", "request_too_large", "token_limit_exceeded"}
@@ -62,6 +62,9 @@ def provider_error(exc: BaseException) -> tuple[int | None, str | None]:
                       getattr(exc, "code", None)):
             if isinstance(value, (int, str)) and re.fullmatch(r"[45]\d\d", str(value)):
                 status = status or int(value)
+        status = status or {"InternalServerError": 500, "BadGateway": 502, "BadGatewayError": 502,
+                            "ServiceUnavailable": 503, "ServiceUnavailableError": 503,
+                            "GatewayTimeout": 504, "GatewayTimeoutError": 504}.get(type(exc).__name__)
         bad_request |= type(exc).__name__ == "BadRequestError"
         body = getattr(exc, "body", None)
         if isinstance(body, (str, bytes)):
@@ -90,11 +93,16 @@ def provider_error(exc: BaseException) -> tuple[int | None, str | None]:
                         if subtype in (None, "invalid_request_error") or code.lower() in _TERMINAL_CODES:
                             subtype = code.lower()
         exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    if status is not None and 500 <= status <= 599 and subtype not in _TERMINAL_CODES:
+        subtype = "server_error"
     return status or (400 if bad_request else None), subtype
 
 
 def _transient_reason(error: BaseException) -> str | None:
     """Handle SDK status codes as well as exceptions wrapped by CrewAI."""
+    status, subtype = provider_error(error)
+    if status is not None and 500 <= status <= 599 and subtype not in _TERMINAL_CODES:
+        return "server_error"
     seen = set()
     while error is not None and id(error) not in seen:
         seen.add(id(error))

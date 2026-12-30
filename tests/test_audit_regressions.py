@@ -270,7 +270,7 @@ def test_preapproval_probe_and_refill(monkeypatch, tmp_path):
               "Medical imaging", "Molecular pathways", "Infrastructure", "Education and policy"]
     rows = [dict(url=u, title=t, domain=u.split("/")[2], snippet="Study findings.", query="research")
             for u, t in zip(urls, titles)]
-    monkeypatch.setattr(main, "search_tavily_results", lambda _: rows)
+    monkeypatch.setattr(main, "search_tavily_results", lambda _, **kwargs: rows)
     monkeypatch.setattr(main, "VERIFIED_SEARCH_SOURCES", {})
     monkeypatch.setattr(main, "VERIFIED_SEARCH_URLS", set())
     with search.apify_session():
@@ -471,7 +471,7 @@ def test_offline_skipped_and_audit_saved(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "VERIFIED_SEARCH_URLS", set())
     rows = [dict(url=url, title=f"Evidence on {domain}", domain=domain, snippet="Study data", query="test")
             for url in urls for domain in [url.split("/")[2]]]
-    monkeypatch.setattr(main, "search_tavily_results", lambda _: rows)
+    monkeypatch.setattr(main, "search_tavily_results", lambda _, **kwargs: rows)
 
     async def scenario():
         engine = create_async_engine("sqlite+aiosqlite:///:memory:")
@@ -677,4 +677,4 @@ def test_institutional_backfill_before_secondary(monkeypatch):
     assert audit["checked"] == 7
     asyncio.run(main._check_with_backfill("work", primary, {}))
     search_call.assert_called_once()
-    assert "site:" in search_call.call_args.args[0]
+    assert "iea.org" in search_call.call_args.kwargs["include_domains"]

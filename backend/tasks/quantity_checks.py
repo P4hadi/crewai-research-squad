@@ -267,6 +267,25 @@ _PROOF = re.compile(r"\b(?:prov(?:e[sd]?|ing)|guarantees?|directly causes?|"
                     r"establish(?:es|ed)? causal(?:ity| effects?)|eliminates?)\b", re.I)
 
 
+_SIMULATION = re.compile(r"\b(?:stochastic|simulations?|simulated|modeled potential|modelled potential)\b", re.I)
+_FIELD_MEASUREMENTS = re.compile(
+    r"\b(?:field measurements?|field trial|measured field outcomes?|observed field outcomes?|"
+    r"field deployment data|measured on[- ]site|real[- ]world (?:trial|measurements?))\b", re.I)
+
+
+def _observed_output(sentence: str) -> bool:
+    for match in re.finditer(r"\b(?:observed|(?:empirical )?field deployment)\b", sentence, re.I):
+        prefix = sentence[:match.start()]
+        if re.search(r"\b(?:not|never|no|without|rather than|instead of|not an?|planned|proposed|future|simulated|modeled|modelled)\s+$", prefix, re.I):
+            continue
+        if match[0].lower() == "observed" and re.match(
+                r"\s+(?:historical |input )?(?:weather|load|input|training|meteorological)\b",
+                sentence[match.end():], re.I):
+            continue
+        return True
+    return False
+
+
 def _overclaim(sentence):
     for verb in _PROOF.finditer(sentence):
         if not re.search(r"(?i)\b(?:not|never|cannot|can't|doesn't|unable to|fails? to|insufficient to)"
@@ -430,6 +449,13 @@ def quantity_flags(body: str, evidence: dict) -> list[dict]:
                     if negative.search(excerpt) and not positive.search(without_nulls):
                         flag("significance_overclaim", i, excerpt,
                              "Draft claims significance but the cited excerpt explicitly reports a non-significant result.")
+
+            if (_observed_output(sentence)
+                    and not any(_FIELD_MEASUREMENTS.search(evidence[i]["excerpt"]) for i in ids)):
+                for i in ids:
+                    if _SIMULATION.search(evidence[i]["excerpt"]):
+                        flag("modeled_as_observed", i, evidence[i]["excerpt"],
+                             "Simulation or stochastic planning results are modeled potential, not observed field outcomes.")
 
             measures = list(_measures(sentence))
             forecasts = []
