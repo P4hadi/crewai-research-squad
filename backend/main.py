@@ -127,7 +127,7 @@ def compact_citations(body: str, sources: list[dict], verification: dict) -> tup
             remapped = [str(mapping[n]) for n in numbers if n in mapping]
             return match[1] + ("[" + ", ".join(remapped) + "]" if remapped else "(not cited)")
         if "issue" in claim:
-            claim["issue"] = re.sub(r"(?i)(\b(?:source|reference|for|in|from)\s+)\[(\d+(?:\s*,\s*\d+)*)\]",
+            claim["issue"] = re.sub(r"(?i)(\b(?:source|reference|citation|for|in|from)\s+)\[(\d+(?:\s*,\s*\d+)*)\]",
                                     remap_issue, claim["issue"])
             claim["issue"] = re.sub(
                 r"(?i)(\b(?:source|reference)\s+)(\d+)\b(?!\s*/\s*\d)",
