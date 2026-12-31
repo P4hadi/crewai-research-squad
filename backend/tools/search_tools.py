@@ -142,8 +142,9 @@ def authority_rank(url: str, title: str = "") -> int:
             or (not matches_domain(host, INSTITUTIONAL_DOMAINS)
                 and re.search(r"/[a-z]{2}-[a-z]{2}/[^?#]*(?:statistics|stats)\b", parsed.path, re.I))):
         return 4
-    if summary_type(url, title):
-        return 2
+    summary = summary_type(url, title)
+    if summary:
+        return 3 if summary == "coursework" else 2
     if host.endswith((".edu", ".ac.uk")) and re.search(r"/blogs?(?:/|$)", parsed.path, re.I):
         return 2
     if matches_domain(host, {"academia.edu", "researchgate.net", "thewrap.com", "variety.com",
@@ -351,14 +352,28 @@ def _trim_primary_abstract(abstract: str, budget: int, topic: str = "") -> str:
     return result
 
 
+def _html_text(value: str) -> str:
+    if not re.search(r"<(?:table|tr|td|th)\b", value, re.I):
+        return value
+    soup = BeautifulSoup(value, "html.parser")
+    for row in reversed(soup.find_all("tr")):
+        cells = row.find_all(["th", "td"], recursive=False)
+        if cells:
+            row.replace_with("\n" + " | ".join(" ".join(cell.stripped_strings) for cell in cells) + "\n")
+    return re.sub(r"\n[ \t]*\n+", "\n", soup.get_text(" ", strip=False)).strip()
+
+
 def grounded_excerpt(summary: str, snippet: str, year: str | None, topic: str = "") -> str:
     """Keep study results ahead of secondary mentions within one approved snapshot."""
     limit = WRITER_SNIPPET_CHARS
     snippet = clean_snippet(snippet)
     if not isinstance(summary, str) or not summary.strip():
         return extract_key_sentences(snippet, topic, max_chars=limit)
+    summary = _html_text(summary)
     plain = BeautifulSoup(summary, "html.parser").get_text(" ", strip=True) if "<" in summary else summary
-    abstract = " ".join(clean_snippet(plain).split())
+    abstract = clean_snippet(plain)
+    if " | " not in abstract:
+        abstract = " ".join(abstract.split())
     abstract = re.sub(r"(?i)^abstract\b[\s:.-]*", "", abstract)
     abstract = re.split(r"(?i)\b(?:related work|references)\s*:", abstract, maxsplit=1)[0].strip()
     if re.match(r"(?i)^(?:download\b|reference data\b|view (?:full|article)|sign in\b|subscribe\b|navigation\b)", abstract):
@@ -377,6 +392,7 @@ def grounded_excerpt(summary: str, snippet: str, year: str | None, topic: str = 
 
 def clean_snippet(text: str) -> str:
     """Remove recurring PDF page furniture before selecting evidence."""
+    text = _html_text(text or "")
     text = re.split(
         r"(?i)(?:^|\s)#{1,6}\s+[^\n]{1,200}(?=\s+\d{1,3}%\s*match\b)"
         r"|\b(?:recommended (?:papers|articles)|related (?:papers|articles)|similar papers|people also read|readers also viewed|you may also like)\b"
@@ -391,6 +407,9 @@ def clean_snippet(text: str) -> str:
         if re.search(r"(?i)\b(?:doi|https?://|et al\.|journal|vol\.|pp\.)", candidate):
             text = text[:tail.start()]
     for line in text.splitlines():
+        if " | " in line:
+            lines.append(line.strip())
+            continue
         line = re.sub(r"(?i)^\s*(?:page\s+)?\d{1,4}\s*[-|]\s+(?=[A-Za-z])", "", line)
         if re.match(r"(?i)^\s*(?:citation:|cite this article|how to cite|copyright\b)", line):
             continue
@@ -544,6 +563,12 @@ def extract_key_sentences(text: str, query: str, max_chars: int = WRITER_SNIPPET
         if re.match(r"^(?:#{1,6} +|(?:Table|Figure) +\d+[.: -])", line, re.I):
             heading = line
             continue
+        if " | " in line:
+            if not re.search(r"\d", line) and not re.fullmatch(r"[ :|-]+", line):
+                heading = line
+            elif not re.fullmatch(r"[ :|-]+", line):
+                sentences.append((heading, line))
+            continue
         sentences.extend((heading, part) for part in split_sentences(line))
     scored = []
     for index, (heading, sentence) in enumerate(sentences):
@@ -566,8 +591,9 @@ def extract_key_sentences(text: str, query: str, max_chars: int = WRITER_SNIPPET
         scored.append((score, index, sentence))
 
     kept = _select_evidence(scored, query, max_chars)
+    if any(" | " in sentence for _, sentence in kept):
+        return "\n".join(sentence for _, sentence in kept)
     return " ".join(sentence for _, sentence in kept) if kept else text[:max_chars]
-
 
 
 # URLs/domains excluded by a Reload Sources action so re-runs return different sites
@@ -689,7 +715,7 @@ def _page_metadata(data: bytes) -> dict | None:
     if not result.get("abstract"):
         section = soup.select_one("section.abstract, div.abstract, [role=doc-abstract], #Abs1-content")
         if section:
-            result["abstract"] = section.get_text(" ", strip=True)
+            result["abstract"] = _html_text(str(section)) if section.find("tr") else section.get_text(" ", strip=True)
         elif tags.get("description") and (academic or tags.get("citation_publication_date")):
             result["abstract"] = tags["description"]
     return result
@@ -769,11 +795,22 @@ def pdf_heading_metadata(lines: list[str], sizes: list[float] | None = None) -> 
                     if re.fullmatch(r"(?:[A-Z][A-Za-z]+[ ]+){1,6}(?:Research Service|Agency)", line.strip())), None)
     if service:
         tags["institution"] = service
-    agency = re.search(r"\b((?:[A-Z][A-Za-z.]*\s+){1,4}Department of [A-Z][A-Za-z &-]+?)"
-                       r"(?=\s*\(|\s+(?:is|has|presents|submits|transmits)\b|[.,]|$)",
-                       " ".join(lines[:60]))
-    if agency:
-        tags["institution"] = re.sub(r"^The\s+", "", agency[1]).strip()
+    # PDF line breaks delimit author lists and departments. Preserve a
+    # state name only in a formal agency label with an explicit acronym.
+    for line in lines[:60]:
+        line = line.strip()
+        agency = re.search(r"\b((?:[A-Z][a-z]+ ){1,3}Department of [A-Z][A-Za-z &-]+?)"
+                           r"(?= \([A-Z]{2,10}\))", line)
+        if agency:
+            tags["institution"] = agency[1].removeprefix("The ")
+            break
+        affiliation = re.search(r"\b((?:University|Institute|Department) of [A-Z][A-Za-z &'-]+)"
+                                r"(?=[.,(;]|$)", line)
+        if affiliation:
+            if not tags.get("institution") or tags["institution"].startswith("Department of "):
+                tags["institution"] = affiliation[1].strip()
+            if not affiliation[1].startswith("Department"):
+                break
 
     dangling = re.compile(r"(?i)\b(?:is|are|was|were|of|in|for|to|with|and|the|on)$|:$")
     for index, line in enumerate(lines[:40]):
@@ -876,21 +913,42 @@ async def _lookup_pubmed(session, pmid: str) -> dict:
 
 
 async def _lookup_title(session, title: str) -> dict:
-    """Fail-soft, bounded title search at a fixed Crossref endpoint."""
+    """Retry one transient Crossref title failure. Keep diagnostics free of query text."""
     url = "https://api.crossref.org/works?rows=3&query.title=" + quote(title[:300], safe="")
-    try:
-        async with session.request("GET", url, allow_redirects=False,
-                                   headers={"Accept": "application/json"}) as response:
-            if response.status != 200:
-                return {}
-            try:
-                await response.content.readexactly(256 * 1024)
-                return {}
-            except asyncio.IncompleteReadError as exc:
-                return crossref_title_metadata(json.loads(exc.partial), title)
-    except (aiohttp.ClientError, OSError, ValueError, TypeError, KeyError, AttributeError,
-            IndexError, RecursionError):
-        return {}
+    headers = {"Accept": "application/json", "User-Agent": "AcademicResearchCrew/1.0 (Crossref metadata lookup)"}
+    contact = os.getenv("CROSSREF_MAILTO", "").strip()
+    if re.fullmatch(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9.-]+", contact):
+        headers["User-Agent"] += f" (mailto:{contact})"
+        headers["mailto"] = contact
+    for attempt in range(2):
+        try:
+            async with session.request("GET", url, allow_redirects=False, headers=headers, timeout=5) as response:
+                if response.status != 200:
+                    reason = f"http_{response.status}"
+                    if response.status < 500:
+                        break
+                else:
+                    try:
+                        await response.content.readexactly(256 * 1024)
+                        reason = "response_too_large"
+                    except asyncio.IncompleteReadError as exc:
+                        match = crossref_title_metadata(json.loads(exc.partial), title)
+                        if match:
+                            return match
+                        reason = "no_title_match"
+                    break
+        except asyncio.TimeoutError:
+            reason = "timeout"
+        except (aiohttp.ClientError, OSError):
+            reason = "transport_error"
+            break
+        except (ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError):
+            reason = "invalid_response"
+            break
+        if attempt == 0:
+            await asyncio.sleep(0.15)
+    logger.info("Crossref title lookup failed (%s)", reason)
+    return {}
 
 
 def _dns_status(error: socket.gaierror) -> str:
@@ -1058,13 +1116,17 @@ async def check_candidates(candidates: list[dict], audit: dict | None = None, *,
                      or (publisher and not metadata.get("author")))):
             async with slots:
                 try:
-                    registered = await asyncio.wait_for(_lookup_title(session, title), timeout=3)
+                    registered = await _lookup_title(session, title)
                 except asyncio.TimeoutError:
                     registered = {}
-            if registered:
-                # Reject a title result that contradicts an already identified DOI.
-                if not metadata.get("doi") or metadata["doi"].casefold() == registered.get("doi", "").casefold():
-                    metadata.update({k: v for k, v in registered.items() if v})
+            if registered and metadata.get("doi") and metadata["doi"].casefold() != registered.get("doi", "").casefold():
+                registered = {}
+            if not registered:
+                if audit is not None:
+                    audit["crossref_title_failures"] = audit.get("crossref_title_failures", 0) + 1
+                item["metadata_diagnostics"] = {"crossref_title": "unavailable_or_unmatched"}
+            else:
+                metadata.update({k: v for k, v in registered.items() if v})
         summary = metadata.pop("abstract", "")
         year = publication_year({**record, **metadata})
         item["snippet"] = grounded_excerpt(summary, record["snippet"], year, topic or item.get("query") or "")
@@ -1264,8 +1326,8 @@ def _apify_scrape(url: str) -> str:
         if rejected_destination(url, item):
             rejected_pages().add(url)
             return ""
-        content = item.get("text") or item.get("markdown")
-        return content.strip() if isinstance(content, str) else ""
+        content = item.get("markdown") or item.get("text")
+        return _html_text(content.strip()) if isinstance(content, str) else ""
     except (requests.RequestException, ValueError):
         return ""
 
@@ -1310,7 +1372,7 @@ def tavily_scraper(url: str) -> str:
                 tavily_content = results[0].get("raw_content", "") or results[0].get("content", "")
                 if tavily_content and len(tavily_content.strip()) >= 500:
                     logger.info("[Hybrid Scraper] Tavily extracted %d chars for %s.", len(tavily_content), url)
-                    return tavily_content[:2500]
+                    return _html_text(tavily_content)[:2500]
                 else:
                     logger.info("[Hybrid Scraper] Tavily returned thin/empty content (%d chars) for %s. Triggering Apify fallback...", len(tavily_content) if tavily_content else 0, url)
             else:

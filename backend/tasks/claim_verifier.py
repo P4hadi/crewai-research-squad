@@ -29,7 +29,8 @@ MAX_REVIEW_REQUEST_CHARS = 18000
 MAX_REPAIR_TARGETS = 8
 MAX_REPAIR_REQUEST_CHARS = 20000  # Approx. 5k input tokens including instructions.
 
-REVIEW_PROMPT = """Flag merged studies in news or portals: keep each study's authors, geography,
+REVIEW_PROMPT = """Reject N from area, capacity or population. Require numeric outcomes per evidenced pillar (max two rows per pillar).
+Flag merged studies in news or portals: keep each study's authors, geography,
 sample size and metric scope separate in every claim and row. Require empirical
 or modeled pillar outcomes, never standalone lab/simulator validation error.
 Flag repeated rows from one secondary summary when primary studies exist.
@@ -550,26 +551,69 @@ def _repair(body: str, claims: list[Claim], evidence: dict) -> str:
             raise RepairValidationError("missing_revised_text", "missing_field")
         if set(answer) != {"replacements"}:
             raise RepairValidationError("malformed_edit_schema", "unexpected_field")
-        replacements = answer["replacements"]
-        if isinstance(replacements, list):
-            for claim, replacement in zip(claims, replacements):
-                if not isinstance(replacement, str):
-                    continue
-                study = re.search(r"(?i)\b(?:a|the)\s+((?:19|20)\d{2})\s+study\s*(\[[\d,\s]+\])?", replacement)
-                if study:
-                    ids = citation_ids(study[2]) if study[2] else {claim.cited_source}
-                    if any(evidence.get(i, {}).get("evidence_type") in {
-                            "industry_article", "market_report", "presentation", "university_news", "institutional_portal"} for i in ids):
-                        raise RepairValidationError("misclassified_evidence")
-                tail = r",\s*(?:according to|as (?:reported|outlined|detailed|noted) in|alongside findings from)\s+(?:a|the)\s+\d{4}\s+(?:study|industry article|market report|presentation|institutional (?:report|briefing))"
-                if re.search(tail, replacement, re.I) and not re.search(tail, claim.sentence, re.I):
-                    raise RepairValidationError("appended_attribution")
-        return _apply_repair(body, claims, len(evidence), answer["replacements"])
+        return _apply_repair(body, claims, len(evidence), answer["replacements"], evidence=evidence)
 
     return _ask(writer_model(), REPAIR_PROMPT, payload, validate_repair=validate)
 
 
-def _apply_repair(body: str, claims: list[Claim], source_count: int, replacements: list[str]) -> str:
+def _validate_attribution(text: str, claims: list[Claim], evidence: dict) -> None:
+    secondary = {"industry_article", "market_report", "presentation", "university_news",
+                 "institutional_portal", "coursework", "extension_summary", "blog", "news"}
+    for study in re.finditer(r"(?i)\b(?:(?:a|the)\s+)?(?:19|20)\d{2}\s+study\s*(\[[\d,\s]+\])?", text):
+        ids = citation_ids(study[1]) if study[1] else {c.cited_source for c in claims}
+        if any(evidence.get(i, {}).get("evidence_type") in secondary for i in ids):
+            raise RepairValidationError("misclassified_evidence")
+    # Distinguish an explicit publication-year correction from padding an
+    # unchanged claim with an anonymous secondary attribution.
+    for claim in claims:
+        if re.search(r"(?i)publication.year|missing.year|\b(?:19|20)\d{2}\b", claim.issue):
+            continue
+        if evidence.get(claim.cited_source, {}).get("evidence_type") not in secondary:
+            continue
+        tail = re.search(r"(?i),\s*according to (?:a|the)\s+\d{4}\s+[\w -]+\s*(?=\[)", text)
+        if tail and text[:tail.start()].strip() == NUMERIC_CITATION.sub("", claim.sentence).strip(" ."):
+            raise RepairValidationError("appended_attribution")
+
+
+def _validate_edit(original: str, replacement: str, source_count: int) -> str:
+    if not isinstance(replacement, str):
+        raise RepairValidationError("malformed_edit_schema")
+    suffix = re.search(r"[\u00b9\u00b2\u00b3\u2070\u2074-\u2079\u2020\u2021]+(?=\s*(?:\[|[.,;:!?]?\s*$))",
+                       replacement)
+    if suffix and (not suffix.start() or not replacement[suffix.start()-1].isalpha()
+                   or strip_prose_footnotes(replacement) != replacement):
+        raise RepairValidationError("appended_attribution")
+    replacement = normalize_percentages(strip_prose_footnotes(replacement.strip()))
+    if not replacement:
+        raise RepairValidationError("missing_revised_text")
+    # Normalize only whitespace inside otherwise well-formed numeric citations.
+    replacement = re.sub(r"\[\s*(\d+(?:\s*,\s*\d+)*)\s*\]",
+                         lambda m: "[" + ", ".join(n.strip() for n in m[1].split(",")) + "]",
+                         replacement)
+    if re.search(r"\n\s*\n|(?:^|\n)\s*(?:#|[-*]\s|\d+\.\s)", replacement):
+        raise RepairValidationError("altered_structure")
+    if "|" in original or "|" in replacement:
+        original_cells = [citation_ids(cell) for cell in original.split("|")]
+        revised_cells = [citation_ids(cell) for cell in replacement.split("|")]
+        if ("\n" in replacement or "\r" in replacement
+                or original.startswith("|") != replacement.startswith("|")
+                or original.endswith("|") != replacement.endswith("|")
+                or original_cells != revised_cells):
+            raise RepairValidationError("altered_structure")
+    replacement = " ".join(replacement.splitlines())
+    ids = citation_ids(replacement)
+    if (ids != citation_ids(original) or any(i < 1 or i > source_count for i in ids)
+            or re.search(r"\[[^\]]*\d[^\]]*\]",
+                         re.sub(r"\[\d[\d,]*\s*/\s*\d[\d,]*\]", "",
+                                NUMERIC_CITATION.sub("", replacement)))):
+        raise RepairValidationError("altered_citation")
+    if not re.search(r"\w", NUMERIC_CITATION.sub("", replacement)):
+        raise RepairValidationError("missing_revised_text")
+    return replacement
+
+
+def _apply_repair(body: str, claims: list[Claim], source_count: int, replacements: list[str],
+                  *, evidence: dict | None = None) -> str:
     if not isinstance(replacements, list):
         raise RepairValidationError("malformed_edit_schema")
     originals = [claim.sentence for claim in claims]
@@ -584,37 +628,20 @@ def _apply_repair(body: str, claims: list[Claim], source_count: int, replacement
         raise RepairValidationError("replacement_count_mismatch")
 
     patches = []
-    for original, replacement in zip(originals, replacements):
-        if not isinstance(replacement, str):
-            raise RepairValidationError("malformed_edit_schema")
-        replacement = normalize_percentages(strip_prose_footnotes(replacement.strip()))
-        if not replacement:
-            raise RepairValidationError("missing_revised_text")
-        # Normalize only whitespace inside otherwise well-formed numeric citations.
-        replacement = re.sub(r"\[\s*(\d+(?:\s*,\s*\d+)*)\s*\]",
-                             lambda m: "[" + ", ".join(n.strip() for n in m[1].split(",")) + "]",
-                             replacement)
-        if re.search(r"\n\s*\n|(?:^|\n)\s*(?:#|[-*]\s|\d+\.\s)", replacement):
-            raise RepairValidationError("altered_structure")
-        if "|" in original or "|" in replacement:
-            original_cells = [citation_ids(cell) for cell in original.split("|")]
-            revised_cells = [citation_ids(cell) for cell in replacement.split("|")]
-            if ("\n" in replacement or "\r" in replacement
-                    or original.startswith("|") != replacement.startswith("|")
-                    or original.endswith("|") != replacement.endswith("|")
-                    or original_cells != revised_cells):
-                raise RepairValidationError("altered_structure")
-        replacement = " ".join(replacement.splitlines())
-        ids = citation_ids(replacement)
-        if (ids != citation_ids(original) or any(i < 1 or i > source_count for i in ids)
-                or re.search(r"\[[^\]]*\d[^\]]*\]",
-                             re.sub(r"\[\d[\d,]*\s*/\s*\d[\d,]*\]", "",
-                                    NUMERIC_CITATION.sub("", replacement)))):
-            raise RepairValidationError("altered_citation")
-        if not re.search(r"\w", NUMERIC_CITATION.sub("", replacement)):
-            raise RepairValidationError("missing_revised_text")
+    rejected = None
+    for index, (original, replacement) in enumerate(zip(originals, replacements)):
+        try:
+            if evidence is not None and isinstance(replacement, str):
+                related = claims if len(originals) == 1 else [claims[index]]
+                _validate_attribution(replacement, related, evidence)
+            replacement = _validate_edit(original, replacement, source_count)
+        except RepairValidationError as exc:
+            rejected = exc
+            continue
         start = body.index(original)
         patches.append((start, start + len(original), replacement))
+    if not patches and rejected:
+        raise rejected
     # Right-to-left offsets keep replacements local even when sentence lengths change.
     boundary = len(body)
     for start, end, replacement in sorted(patches, reverse=True):
