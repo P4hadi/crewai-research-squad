@@ -22,7 +22,7 @@ from .bibliography import (
     arxiv_identifier, arxiv_metadata, citation_metadata, crossref_metadata, display_title,
     linked_metadata, source_doi, publication_year, crossref_title_metadata,
     pubmed_identifier, pubmed_summary_metadata, pdf_creation_date, is_presentation, presentation_metadata,
-    academic_publisher, evidence_type, MARKET_DOMAINS,
+    academic_publisher, evidence_type, MARKET_DOMAINS, catalogue_metadata, summary_type,
 )
 from .sentences import split_sentences
 from crewai.tools import tool
@@ -142,8 +142,9 @@ def authority_rank(url: str, title: str = "") -> int:
             or (not matches_domain(host, INSTITUTIONAL_DOMAINS)
                 and re.search(r"/[a-z]{2}-[a-z]{2}/[^?#]*(?:statistics|stats)\b", parsed.path, re.I))):
         return 4
-    if host.endswith((".edu", ".ac.uk")) and (re.search(r"/(?:blogs?|news|bcnews|stories|press)(?:/|$)", parsed.path, re.I)
-                                            or re.match(r"(?:news|press|stories)\.", host, re.I)):
+    if summary_type(url, title):
+        return 2
+    if host.endswith((".edu", ".ac.uk")) and re.search(r"/blogs?(?:/|$)", parsed.path, re.I):
         return 2
     if matches_domain(host, {"academia.edu", "researchgate.net", "thewrap.com", "variety.com",
                              "mashable.com", "businessinsider.com"}):
@@ -443,7 +444,10 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
         r"tutorial|overview|welcome|new|articles?|medium|site|pressreleasepage)(?:\b|$)"
     )
     filename = re.compile(r"(?i)\.(?:pdf|xml|docx?|html?|aspx?|xlsx?)$")
-    title = " ".join((title or "").split())
+    title = re.split(r"\s+\u00b7\s+", " ".join((title or "").split()), maxsplit=1)[0]
+    draft = re.compile(r"(?i)\b(?:(?:master|final)\s+draft\b|draft\s*-|untitled\b)")
+    if draft.search(title):
+        title = ""
     title = re.sub(r"^([^:|]+?)\s*(?::\s*\1\s*)+(?=\||:|$)", r"\1 ", title, flags=re.I).strip()
     clean = display_title(title)
     cleaned_metadata = clean != title
@@ -457,7 +461,7 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
 
     def body_fragment(value: str) -> bool:
         # PDF text layers can retain multiple discretionary breaks in a single sentence.
-        return bool(invalid_display_title(value) or generic.match(value.strip("#* ")) or noise.search(value) or re.search(
+        return bool(draft.search(value) or invalid_display_title(value) or generic.match(value.strip("#* ")) or noise.search(value) or re.search(
             r"\b(?:is|are|was|were|in|of|for|the|to|with|and|on|including|fostering|promoting|enabling|supporting|building|through|among)$",
             value.rstrip(" .,:;"), re.I) or len(re.findall(r"\b[a-z]{2,}-[a-z]{3,}\b", value)) >= 2
                     and re.search(r"\b(?:this (?:study|paper|research)|as follows|we (?:will|propose))\b", value, re.I))
@@ -504,7 +508,7 @@ def clean_title(title: str, url: str, snippet: str = "") -> str:
         if (len(words) >= 5 and not body_fragment(slug) and not body_fragment(words)
                 and not generic.match(words) and not words.isdigit()):
             return " ".join(w.upper() if w.lower() in {"ai", "gpu", "us"} else w.capitalize()
-                            for w in words.split()[:12])
+                            for w in words.split()[:26])
     return "Verified Source" if url else ""
 
 
@@ -1005,6 +1009,12 @@ async def check_candidates(candidates: list[dict], audit: dict | None = None, *,
         host = (urlsplit(item["url"]).hostname or "").lower()
         government = matches_domain(host, {"gov", "gov.uk", "gov.in", "gov.au"})
         if government:
+            if not metadata.get("journal") and not metadata.get("doi"):
+                for key, value in catalogue_metadata(item.get("snippet") or "").items():
+                    if key == "publication_year" and publication_year(metadata):
+                        continue
+                    if not metadata.get(key):
+                        metadata[key] = value
             if metadata.get("document_year"):
                 metadata.update(publication_year=metadata["document_year"], year_provenance="document_title")
             elif metadata.get("pdf_creation_date") and not publication_year({**item, **metadata}):

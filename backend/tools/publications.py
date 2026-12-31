@@ -4,6 +4,7 @@ import re
 from difflib import SequenceMatcher
 from urllib.parse import urlsplit
 
+from .bibliography import publication_year
 from .search_tools import (MAX_SOURCES, MIN_SOURCES, blocked_url, rejected_pages,
                            off_domain_source, source_outcome_score)
 from .search_tools import authority_rank, clean_snippet, clean_title, publication_ids, registrable_domain, weak_empirical_source
@@ -19,6 +20,20 @@ def same_title(a: str, b: str) -> bool:
     if min(len(a), len(b)) < 24:
         return False
     return a[:41] == b[:41] or SequenceMatcher(None, a, b).ratio() >= 0.82
+
+
+def relevance_penalty(source: dict, topic: str) -> int:
+    """Prefer current, mode-matched evidence for contemporary research questions."""
+    if not topic:
+        return 0
+    title = source.get("title") or ""
+    history = re.search(r"(?i)\b(?:histor\w*|archival|pre[- ]?2000|(?:18|19)\d{2})\b", topic)
+    year = publication_year({**source, **(source.get("citation_metadata") or {})})
+    archival = bool(year and int(year) < 2000 and not history)
+    heating = re.search(r"(?i)\b(?:heating|space heat|heat pumps?|decarboni[sz]\w*)\b", topic)
+    cooling_only = (heating and not re.search(r"(?i)\bcooling\b", topic)
+                    and re.search(r"(?i)\bcooling[- ](?:mode|only)\b", title))
+    return int(archival) + int(bool(cooling_only))
 
 
 def curate(candidates: list[dict], limit: int, topic: str = "") -> list[dict]:
@@ -52,7 +67,7 @@ def curate(candidates: list[dict], limit: int, topic: str = "") -> list[dict]:
 
     def priority(item):
         return (item.get("link_status") != "ok", off_domain_source(item, topic),
-                -source_outcome_score(item, topic), authority_rank(item["url"], item["title"]))
+                relevance_penalty(item, topic), -source_outcome_score(item, topic), authority_rank(item["url"], item["title"]))
 
     distinct = {}
     for source, _, _ in selected:

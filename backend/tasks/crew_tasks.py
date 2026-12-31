@@ -47,6 +47,12 @@ def strip_prose_footnotes(text: str) -> str:
 
 
 METHODOLOGY_RULES = """
+For university_news and institutional_portal summaries, keep each underlying
+study's authors, location, sample size, period and metric scope together. Never
+merge different studies in a claim or table row. Use at most one row per secondary
+summary when primary studies are available. Each Measured outcome must quantify
+an empirical or modeled result for a requested pillar. Laboratory or simulator
+validation error is a limitation, never a standalone outcome row.
 Use the supplied evidence_type and title: industry articles, news/blog posts,
 market reports, and presentations are not experimental studies. Label them by
 their actual type and year. Integrate publication years within sentences; never

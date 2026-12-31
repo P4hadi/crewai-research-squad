@@ -16,7 +16,7 @@ ACADEMIC_PUBLISHERS = {
 MARKET_DOMAINS = {"dataintelo.com", "grandviewresearch.com", "mordorintelligence.com",
                   "fortunebusinessinsights.com", "precedenceresearch.com"}
 EVIDENCE_TYPES = {"peer_reviewed_article", "preprint", "institutional_report",
-                  "industry_article", "market_report", "presentation"}
+                  "industry_article", "market_report", "presentation", "university_news", "institutional_portal"}
 
 
 def academic_publisher(url: str) -> bool:
@@ -24,11 +24,36 @@ def academic_publisher(url: str) -> bool:
     return any(host == domain or host.endswith("." + domain) for domain in ACADEMIC_PUBLISHERS)
 
 
+def summary_type(url: str, title: str = "") -> str | None:
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host.endswith((".edu", ".ac.uk")) and (
+            re.search(r"/(?:news|bcnews|press|stories)(?:/|$)", parsed.path, re.I)
+            or host.startswith(("news.", "press.", "stories."))):
+        return "university_news"
+    if host.endswith((".gov", ".gov.uk", ".gov.in")) and not parsed.path.lower().endswith(".pdf"):
+        path = parsed.path.rstrip("/")
+        if re.search(r"/(?:reports|publications|studies)/[^/]+$", path, re.I):
+            return None
+        hub_path = re.search(r"/(?:portal|overview|resources|studies|resource-library|reports)$", path, re.I)
+        label = (title or "") + " " + path.split("/")[-1].replace("-", " ")
+        hub_title = re.search(
+            r"(?i)\b(?:resource (?:hub|library|directory)|collection of reports|research portal|"
+            r"examples of end-use load profiles|residential building stock (?:decarbonization )?analysis)\b",
+            label)
+        if hub_path or hub_title:
+            return "institutional_portal"
+    return None
+
+
 def evidence_type(source: dict) -> str:
     """Describe source provenance, not the strength of its measured findings."""
     meta = {**source, **(source.get("citation_metadata") or {})}
     host = (urlsplit(source.get("url") or "").hostname or "").lower()
     title = str(source.get("title") or "")
+    summary = summary_type(source.get("url") or "", title)
+    if summary:
+        return summary
     if is_presentation(source.get("url") or "", title):
         return "presentation"
     if any(host == d or host.endswith("." + d) for d in MARKET_DOMAINS) or re.search(
@@ -207,6 +232,27 @@ def lead_author(source: dict) -> str:
     """Short attribution for the evidence blocks, independent of BibTeX formatting."""
     author = source.get("author") or (source.get("citation_metadata") or {}).get("author") or ""
     return str(author).split(" and ")[0][:60]
+
+
+def catalogue_metadata(snippet: str) -> dict:
+    """Parse labelled technical report records only, never dates in ordinary prose."""
+    number = re.search(r"(?i)\b(?:NBSIR|NISTIR|NIST\s+IR)\s+\d{2,4}-\d{3,6}\b", snippet)
+    if not number:
+        return {}
+    result = {"number": number[0], "type": "techreport"}
+    date_match = re.search(r"(?i)\b(?:January|February|March|April|May|June|July|August|September|"
+                           r"October|November|December)\s+((?:19|20)\d{2})\b", snippet[number.end():])
+    if date_match:
+        result["publication_year"] = date_match[1]
+    agency = re.search(r"(?i)\b(?:National Bureau of Standards|National Institute of Standards and Technology)\b", snippet)
+    if agency:
+        result["institution"] = agency[0]
+    authors = re.search(r"(?im)^[ \t]*Authors?\s*:?[ \t]+(.+?)(?=\s+(?:Title|Corporate|Report|Institution)\b|$)", snippet)
+    if authors:
+        names = [name.strip() for name in authors[1].split("|") if name.strip()]
+        if names:
+            result["author"] = " and ".join(names)
+    return result
 
 
 def publication_year(source: dict) -> str | None:
@@ -511,6 +557,8 @@ def bibtex_entry(source: dict, used_keys: set[str] | None = None) -> str:
         fields["school"] = _tex(meta["institution"])
     elif meta.get("institution"):
         fields["institution"] = _tex(meta["institution"])
+    if kind == "techreport" and row.get("number"):
+        fields["number"] = _tex(row["number"])
     if meta.get("publisher"):
         fields["publisher"] = _tex(meta["publisher"])
     if kind == "inproceedings":

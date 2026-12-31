@@ -85,6 +85,10 @@ def _measures(text):
             unit = unit[:-1]
         unit = re.sub(r"\s+", "", unit)
         bound = _BOUND.search(cleaned[:match.start()])
+        # "Over ten years" can describe the measurement window.
+        if bound and bound[0].strip().lower() == "over" and re.match(
+                r"\s+(?:years?|months?|weeks?|days?|decades?)\b", cleaned[match.end():], re.I):
+            bound = None
         operator = bound[0].strip().casefold() if bound else ""
         start = bound.start() if bound else match.start()
         yield Measure(text[start:match.end()].strip(), value, _SCALE.get(scale, 1), unit, text,
