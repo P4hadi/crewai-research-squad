@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <script>
+    let choice;
+    try { choice = localStorage.getItem('theme') } catch {}
+    document.documentElement.dataset.theme = ['dark', 'light'].includes(choice)
+      ? choice : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  </script>
+  <title>Folio &middot; Research workspace</title>
+  <link rel="icon" href="folio.svg">
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="workspace.css">
+  <link rel="stylesheet" href="report.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#workspace">Skip to workspace</a>
+  <aside inert id="sidebar" aria-label="Research navigation">
+    <div class="brand"><img src="folio.svg" alt="" width="35" height="35">Folio
+      <button id="close" class="icon-only" aria-label="Close sidebar" data-icon="close"></button>
+    </div>
+    <button class="primary" id="new" data-icon="plus">New Investigation</button>
+    <div class="row history-title">
+      <h2>Session history</h2>
+      <button class="icon-only" id="search" data-icon="search" aria-label="Search history" aria-expanded="false" aria-controls="filter"></button>
+    </div>
+    <input id="filter" type="search" aria-label="Filter history by topic" placeholder="Search topics&hellip;" hidden>
+    <nav id="history" aria-label="Session history"></nav>
+    <footer class="row"><span id="connection" role="status">Connecting&hellip;</span>
+      <button class="icon-only" id="refresh" aria-label="Refresh session history" title="Refresh session history" data-icon="refresh"></button>
+    </footer>
+  </aside>
+  <div id="shade" hidden></div>
+  <div id="page">
+    <header>
+      <button id="toggle" class="icon-only" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="true" data-icon="panel"></button>
+      <span class="divider"></span>
+      <span class="crumb">Research workspace</span>
+      <div class="actions">
+        <button class="quiet" id="guide" data-icon="help">Quick guide</button>
+        <span class="divider"></span>
+        <button class="quiet" id="theme" aria-pressed="false"></button>
+      </div>
+    </header>
+    <main id="workspace" tabindex="-1">
+      <div id="notice" role="alert" hidden></div>
+      <div id="setup">
+        <div class="hero">
+          <svg class="landscape" viewBox="0 0 600 200" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+ <defs>
+  <linearGradient id="mist"><stop stop-color="white" stop-opacity="0"/><stop offset=".33" stop-color="white"/></linearGradient>
+  <mask id="fade"><path fill="url(#mist)" d="M0 0h600v200H0z"/></mask>
+  <pattern id="etch" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(38)"><path stroke="var(--paper)" stroke-width=".85" d="M1 0V4"/></pattern>
+  <pattern id="sky" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".9" fill="currentColor"/></pattern>
+  <path id="fir" d="M0 0 -2 9 -1 8 -4 15 -2 14 -6 22 -4 21 -8 30 -5 29 -10 38 -8 37 -12 45 -3 44 -3 52 2 52 2 44 12 46 8 37 11 38 5 29 8 30 4 21 6 22 2 14 4 15 1 8 2 9Z"/>
+  <path id="range" d="M0 183 65 157 89 151 134 122 151 126 204 88 224 90 264 48 282 66 293 67 305 85 312 83 343 116 368 103 403 114 443 101 492 126 530 119 589 145 600 139V200H0Z"/>
+ </defs>
+ <g mask="url(#fade)">
+  <path fill="url(#sky)" opacity=".18" d="M90 30h510v170H90Z"/>
+  <circle cx="390" cy="82" r="42" fill="var(--sun)"/>
+  <g fill="none" stroke="currentColor" opacity=".28">
+   <path d="M142 91h88m-74-6h46m220-15h86m-53-5h34m-119 30h105m-83-5h46M279 52h50M341 81h37m-14-4h19"/>
+   <circle cx="390" cy="82" r="49" stroke-dasharray="1 4"/>
+  </g>
+  <path d="M0 171 71 138 113 131 159 99 180 107 197 88 216 91 249 69 317 100 351 77 386 103 422 78 438 82 498 41 511 57 519 53 546 80 572 75 600 92V200H0" fill="var(--far)"/>
+  <path d="M338 102 352 77 369 100 353 87 354 95 349 90ZM437 102 498 41 486 64 479 67 467 89 463 81 452 98ZM498 41 507 64 518 53 544 82 517 66 509 76 494 62Z" fill="var(--snow)"/>
+  <use href="#range" fill="var(--mid)"/>
+  <use href="#range" fill="url(#etch)" opacity=".43"/>
+  <path fill="var(--snow)" d="M133 123 151 126 204 88 224 90 264 48 258 66 246 73 246 81 233 83 236 88 207 104 212 95 191 109 196 106 170 128 151 130ZM264 48 282 66 293 67 305 85 289 75 294 86 280 76 271 73 273 62ZM258 76 242 102 228 110 215 128 239 112 245 109 254 88Z"/>
+  <path fill="var(--ridge)" d="M264 48 272 70 262 67 256 96 263 85 259 112 273 94 278 104 306 121 290 99 279 79 287 94 310 103 293 80 312 88 344 116 370 105 396 125 411 195 199 194 228 140 253 111 241 132 257 103 249 109 257 89Z"/>
+  <path fill="url(#etch)" opacity=".42" d="M266 54 280 88 317 134 263 109 248 141 226 153 258 102Z"/>
+  <path fill="var(--middle)" d="M0 185Q84 183 155 146L184 143 211 131 243 144 253 143 291 157 348 130 376 137 445 119 529 141 600 116V200H0Z"/>
+  <path fill="var(--ridge)" d="M0 197Q72 181 133 177L175 161 196 164 238 151 294 162 355 144 375 147 467 129 600 97V200H0Z"/>
+  <g fill="var(--ridge)"><use href="#fir" transform="translate(122 180) scale(0.17)"/><use href="#fir" transform="translate(128 173) scale(0.26)"/><use href="#fir" transform="translate(134 163) scale(0.41)"/><use href="#fir" transform="translate(140 160) scale(0.43)"/><use href="#fir" transform="translate(146 171) scale(0.19)"/><use href="#fir" transform="translate(152 165) scale(0.31)"/><use href="#fir" transform="translate(158 167) scale(0.27)"/><use href="#fir" transform="translate(164 152) scale(0.59)"/><use href="#fir" transform="translate(170 153) scale(0.60)"/><use href="#fir" transform="translate(176 153) scale(0.60)"/><use href="#fir" transform="translate(182 173) scale(0.18)"/><use href="#fir" transform="translate(188 163) scale(0.36)"/><use href="#fir" transform="translate(194 170) scale(0.20)"/><use href="#fir" transform="translate(200 154) scale(0.46)"/><use href="#fir" transform="translate(206 154) scale(0.41)"/><use href="#fir" transform="translate(212 143) scale(0.59)"/><use href="#fir" transform="translate(218 148) scale(0.42)"/><use href="#fir" transform="translate(224 151) scale(0.34)"/><use href="#fir" transform="translate(230 158) scale(0.18)"/><use href="#fir" transform="translate(236 156) scale(0.24)"/><use href="#fir" transform="translate(242 145) scale(0.46)"/><use href="#fir" transform="translate(248 154) scale(0.30)"/><use href="#fir" transform="translate(254 146) scale(0.49)"/><use href="#fir" transform="translate(260 145) scale(0.51)"/><use href="#fir" transform="translate(266 143) scale(0.53)"/><use href="#fir" transform="translate(272 142) scale(0.53)"/><use href="#fir" transform="translate(278 150) scale(0.32)"/><use href="#fir" transform="translate(284 138) scale(0.51)"/><use href="#fir" transform="translate(290 139) scale(0.43)"/><use href="#fir" transform="translate(296 127) scale(0.61)"/><use href="#fir" transform="translate(302 129) scale(0.54)"/><use href="#fir" transform="translate(308 127) scale(0.55)"/><use href="#fir" transform="translate(314 138) scale(0.33)"/><use href="#fir" transform="translate(320 141) scale(0.28)"/><use href="#fir" transform="translate(326 133) scale(0.45)"/><use href="#fir" transform="translate(332 138) scale(0.37)"/><use href="#fir" transform="translate(338 131) scale(0.51)"/><use href="#fir" transform="translate(344 135) scale(0.43)"/><use href="#fir" transform="translate(350 134) scale(0.44)"/><use href="#fir" transform="translate(356 141) scale(0.25)"/><use href="#fir" transform="translate(362 129) scale(0.45)"/></g>
+  <g transform="translate(426 54)" stroke="var(--ink)" stroke-linejoin="round" stroke-width="1.5">
+   <path fill="var(--ink)" d="m31 29-34-32 7-6 34 30Z"/>
+   <path fill="var(--snow)" d="m9 0-9-9 5-6 11 10Z"/>
+   <path fill="var(--snow)" d="M0 49Q0 11 38 11T76 49Z"/>
+   <path fill="var(--middle)" d="M45 12Q68 22 65 49H77Q75 16 45 12Z"/>
+   <path fill="none" d="M28 13Q14 22 14 48m31-35q9 9 10 35M34 12 36 48"/>
+   <path fill="var(--ink)" d="M19 16 28 12 42 49H31Z"/>
+   <path fill="var(--snow)" d="M-3 47H79V52H-3ZM1 52H75V90H1Z"/>
+   <path fill="var(--middle)" d="M46 53H74V90H46Z" stroke="none"/>
+   <path fill="url(#etch)" d="M46 53H74V90H46Z" stroke="none"/>
+   <path fill="var(--snow)" d="M-6 73H24V92H-6ZM-9 70H28V74H-9Z"/>
+   <path fill="var(--ink)" d="M8 60h4v6H8zm12 0h4v6h-4zm12 0h4v6h-4zm12 0h4v6h-4zm12 0h4v6h-4zm10 0h4v6h-4zM32 76h9v14h-9z"/>
+   <path d="M1 55H75M17 13V-5m0 3h6" fill="none"/>
+  </g>
+  <path fill="var(--ink)" d="M0 202 99 196 157 188 184 189 217 181 263 190 315 173 337 174 359 163 388 160 405 147 428 141 457 143 477 138 503 141 546 118 581 124 600 104V203Z"/>
+  <g fill="var(--ink)"><use href="#fir" transform="translate(245 181) scale(0.34)"/><use href="#fir" transform="translate(252 158) scale(0.82)"/><use href="#fir" transform="translate(259 175) scale(0.48)"/><use href="#fir" transform="translate(266 168) scale(0.61)"/><use href="#fir" transform="translate(273 171) scale(0.49)"/><use href="#fir" transform="translate(280 159) scale(0.65)"/><use href="#fir" transform="translate(287 157) scale(0.59)"/><use href="#fir" transform="translate(294 146) scale(0.73)"/><use href="#fir" transform="translate(301 153) scale(0.55)"/><use href="#fir" transform="translate(308 167) scale(0.25)"/><use href="#fir" transform="translate(315 155) scale(0.51)"/><use href="#fir" transform="translate(322 164) scale(0.34)"/><use href="#fir" transform="translate(329 141) scale(0.80)"/><use href="#fir" transform="translate(336 139) scale(0.78)"/><use href="#fir" transform="translate(343 136) scale(0.74)"/><use href="#fir" transform="translate(350 130) scale(0.76)"/><use href="#fir" transform="translate(357 147) scale(0.35)"/><use href="#fir" transform="translate(364 128) scale(0.68)"/><use href="#fir" transform="translate(371 124) scale(0.75)"/><use href="#fir" transform="translate(378 135) scale(0.55)"/><use href="#fir" transform="translate(385 129) scale(0.67)"/><use href="#fir" transform="translate(392 142) scale(0.39)"/><use href="#fir" transform="translate(399 117) scale(0.84)"/><use href="#fir" transform="translate(406 132) scale(0.46)"/><use href="#fir" transform="translate(504 115) scale(0.66)"/><use href="#fir" transform="translate(512 96) scale(0.98)"/><use href="#fir" transform="translate(520 107) scale(0.71)"/><use href="#fir" transform="translate(528 88) scale(1.02)"/><use href="#fir" transform="translate(536 90) scale(0.93)"/><use href="#fir" transform="translate(544 83) scale(1.01)"/><use href="#fir" transform="translate(552 106) scale(0.48)"/><use href="#fir" transform="translate(560 105) scale(0.44)"/><use href="#fir" transform="translate(568 52) scale(1.47)"/><use href="#fir" transform="translate(576 52) scale(1.41)"/><use href="#fir" transform="translate(584 53) scale(1.33)"/><use href="#fir" transform="translate(592 83) scale(0.67)"/><use href="#fir" transform="translate(600 73) scale(0.81)"/><use href="#fir" transform="translate(608 46) scale(1.29)"/></g>
+  <path stroke="var(--far)" fill="none" stroke-width="1.2" opacity=".8" d="m348 183 23-13 22-3 21-13 37-6-19 6-13 3-23 17-18 1M421 185l38-24 11-2 25-13-15 11-27 12-15 10m-62 14 32-16 14-15m13 29 48-21 22-21"/>
+  <g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M202 44q7-1 11 5 2-8 10-10m-40 21q5 0 8 4 2-6 8-7m32-33q5 0 8 4 2-6 7-7"/></g>
+ </g>
+</svg>
+          <div class="eyebrow" data-icon="compass">Research brief</div>
+          <h1>New investigation</h1>
+          <p>Explore a topic, review the evidence, and build a cited report.</p>
+        </div>
+        <form id="brief" class="card">
+          <label for="topic">Research topic</label>
+          <textarea id="topic" name="topic" rows="2" required placeholder="What would you like to investigate?"></textarea>
+          <label for="focus">Focus or emphasis <span>Optional</span></label>
+          <textarea id="focus" name="special_instructions" rows="2" placeholder="Specify a region, time period, or perspective for the writer."></textarea>
+          <div class="form-end row">
+            <small data-icon="shield">You&rsquo;ll review sources before drafting.</small>
+            <button class="primary" type="submit" id="start" disabled>Start Investigation</button>
+          </div>
+        </form>
+        <section class="suggestions" aria-labelledby="ideas">
+          <div class="row"><h2 id="ideas">Suggested topics</h2>
+            <button id="shuffle" class="quiet" data-icon="shuffle">Shuffle</button>
+          </div>
+          <div id="topics"></div>
+        </section>
+      </div>
+      <div id="session" hidden></div>
+    </main>
+  </div>
+  <dialog id="help" aria-labelledby="help-title">
+    <div class="row"><h2 id="help-title">Quick guide</h2><button data-icon="close" class="icon-only" aria-label="Close guide"></button></div>
+    <ol>
+      <li><strong>Define your question.</strong> Include the outcomes you want compared in the topic. The optional focus guides the writer.</li>
+      <li><strong>Review the evidence.</strong> Check the excerpts and original links. Higher tiers favor institutional and research sources. You can request a different set before approving.</li>
+      <li><strong>Check the report.</strong> Follow numbered citations to references and expand semantic verification for findings. Citation coverage measures the presence of citations. Check the underlying claims before sharing.</li>
+    </ol>
+  </dialog>
+  <div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
