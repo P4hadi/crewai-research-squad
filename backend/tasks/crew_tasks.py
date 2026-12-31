@@ -47,6 +47,15 @@ def strip_prose_footnotes(text: str) -> str:
 
 
 METHODOLOGY_RULES = """
+Use the supplied evidence_type and title: industry articles, news/blog posts,
+market reports, and presentations are not experimental studies. Label them by
+their actual type and year. Integrate publication years within sentences; never
+append repetitive clauses such as ", according to a 2026 study [3]".
+Prefer Tier 1-2 primary empirical sources for comparison rows when available;
+never derive every comparison row from one Tier 3 article. Reconcile conflicting
+baselines, theoretical ceilings versus achieved values, and cost estimates before
+drawing conclusions. Check "double", "twice", and "half" arithmetically. Keep
+cell-level prototype results distinct from vehicle pack performance and range.
 Every comparison-table Measured outcome must directly answer a requested topic
 pillar (e.g., capture efficiency/rate or cost per tonne), never standalone background
 sector emission shares, feedstock purity, impurity limits or participant counts.

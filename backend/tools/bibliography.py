@@ -9,6 +9,42 @@ from urllib.parse import unquote, urlsplit
 
 _ACRONYMS = re.compile(r"\b(?:MBSE|ISEDJ|O\*NET|SIPRI|PIB|REFLECT|ICC|MoD|FY|AI|LLMs?|GDP|EU|US|UK|SAEM|MCP|NIST|COVID-19|TikTok|NHS|USA|ML|GPU)\b")
 
+ACADEMIC_PUBLISHERS = {
+    "ieeexplore.ieee.org", "sciencedirect.com", "springer.com", "onlinelibrary.wiley.com",
+    "nature.com", "tandfonline.com", "dl.acm.org", "iopscience.iop.org", "rsc.org",
+}
+MARKET_DOMAINS = {"dataintelo.com", "grandviewresearch.com", "mordorintelligence.com",
+                  "fortunebusinessinsights.com", "precedenceresearch.com"}
+EVIDENCE_TYPES = {"peer_reviewed_article", "preprint", "institutional_report",
+                  "industry_article", "market_report", "presentation"}
+
+
+def academic_publisher(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    return any(host == domain or host.endswith("." + domain) for domain in ACADEMIC_PUBLISHERS)
+
+
+def evidence_type(source: dict) -> str:
+    """Describe source provenance, not the strength of its measured findings."""
+    meta = {**source, **(source.get("citation_metadata") or {})}
+    host = (urlsplit(source.get("url") or "").hostname or "").lower()
+    title = str(source.get("title") or "")
+    if is_presentation(source.get("url") or "", title):
+        return "presentation"
+    if any(host == d or host.endswith("." + d) for d in MARKET_DOMAINS) or re.search(
+            r"(?i)market (?:size|share)|forecast report", title):
+        return "market_report"
+    if arxiv_identifier(meta) or re.search(r"(?i)\bpreprint\b", str(meta.get("type") or "")):
+        return "preprint"
+    if re.search(r"/(?:news|media|blog|press|stories)(?:/|$)", urlsplit(source.get("url") or "").path, re.I):
+        return "industry_article"
+    if meta.get("journal") or academic_publisher(source.get("url") or ""):
+        return "peer_reviewed_article"
+    if (host.endswith((".gov", ".gov.uk", ".gov.in", ".edu", ".ac.uk"))
+            or meta.get("institution") or str(meta.get("type") or "") in {"report", "techreport"}):
+        return "institutional_report"
+    return "industry_article"
+
 
 def _case_word(match):
     word = match[0]

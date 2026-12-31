@@ -54,7 +54,7 @@ from backend.tools.search_tools import (
     research_topic,
 )
 from datetime import datetime, timezone
-from .tools.bibliography import bibtex_entry, lead_author, publication_year
+from .tools.bibliography import bibtex_entry, lead_author, publication_year, evidence_type
 import subprocess
 import tempfile
 from .models import SessionCreate, SourceResponse, SourceApprove, SessionStatus
@@ -282,7 +282,8 @@ def _curation_summary(audit: dict, ranked: list[dict], selected: set[str]) -> di
 
 
 def _pillar_supported(pillar: str, sources: list[dict], topic: str = "") -> bool:
-    return any(pillar_outcome_supported(pillar, row, topic) for row in sources)
+    return any(authority_rank(row["url"], row.get("title")) <= 2
+               and pillar_outcome_supported(pillar, row, topic) for row in sources)
 
 
 async def _check_with_backfill(topic: str, ranked: list[dict], audit: dict | None) -> list[dict]:
@@ -336,6 +337,11 @@ async def _check_with_backfill(topic: str, ranked: list[dict], audit: dict | Non
         healthy = [row for row in checked if row.get("link_status") == "ok"
                    and authority_rank(row["url"], row.get("title")) <= 2]
         audit["backfill_query_yield"] = max(0, len(curate(healthy, MAX_SOURCES, topic)) - before)
+    healthy_strong = [row for row in checked if row.get("link_status") == "ok"
+                      and authority_rank(row["url"], row.get("title")) <= 2
+                      and not off_domain_source(row, topic)]
+    if len(curate(healthy_strong, MAX_SOURCES, topic)) == 4:
+        checked = healthy_strong  # Return four strong sources after backfill, not a padded fifth.
     # Keep explicit pillar representatives ahead of redundant candidates so a full
     # ten-source pool does not discard the new evidence merely because it arrived last.
     representatives = []
@@ -582,6 +588,7 @@ def writer_evidence(sources: list[dict], model: str) -> str:
             if lead:
                 title = f"{lead} - {title}"
             rows.append(f"[{source['citation_num']}] **{title}** (publication year: {year or 'unknown'}){url}\n"
+                        f"    Evidence type: {evidence_type(source)}; {authority_tier(source['url'], source['title'])}\n"
                         f"    Snippet: {source['snippet'][:limit]}")
         return "\n".join(rows)
 

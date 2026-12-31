@@ -15,6 +15,7 @@ _NUMBER = re.compile(
     r"(?P<number>\d{1,2}\.\d{2},\d{3}|\d+(?:,\d{2,3})*(?:\.\d+)?)"
     r"(?:[ -]?(?P<scale>lakh crore|thousand|million|billion|trillion|lakh|crore|[kmbt])s?\b)?"
     r"(?:\s*\+?\s*(?P<unit>%|percent(?:age)?\b|per cent\b|GW|TWh|MW|GWh|"
+    r"Wh\s*/\s*(?:kg|L)\b|kWh\s*/\s*kg\b|cycles?\b|"
     r"GPU[ -]?hours?\b|GPUs?\b|chips?\b|parameters?\b|rupees?\b|USD\b|INR\b))?", re.I)
 _OPERATORS = {
     "no less than": ">=", "not less than": ">=", "no more than": "<=", "not greater than": "<=",
@@ -27,7 +28,7 @@ _BOUND = re.compile(r"(?:<=|>=|<|>|\u2264|\u2265|\b(?:" +
 _FUTURE = re.compile(r"\b(?:expect\w*|forecast\w*|projected|projecting|targets?|targeted|targeting|"
                      r"planned|plans?|aims?|anticipated|estimated to|will|would|could|by end|proposed|proposes|scheduled)\b", re.I)
 _REAL = re.compile(r"\b(?:completed|achieved|deployed|spent|delivered|installed|produced|assembled|"
-                   r"tested|reached|reaching|realized|actual|recorded|observed|launched)\b", re.I)
+                   r"tested|reached|reaching|realized|actual|recorded|observed|launched|achieves?|delivers?|supports?)\b", re.I)
 _MONTH = re.compile(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b(?=\s+(?:\d{1,2}(?:st|nd|rd|th)?,?\s+)?(?:19|20)\d{2})", re.I)
 
 
@@ -80,8 +81,9 @@ def _measures(text):
             unit = "GPU-hours" if "hour" in unit else "GPUs"
         elif not scale and not unit and re.fullmatch(r"(19|20)\d{2}", digits):
             unit = "year"
-        elif unit in ("chips", "parameters"):
+        elif unit in ("chips", "parameters", "cycles"):
             unit = unit[:-1]
+        unit = re.sub(r"\s+", "", unit)
         bound = _BOUND.search(cleaned[:match.start()])
         operator = bound[0].strip().casefold() if bound else ""
         start = bound.start() if bound else match.start()
@@ -152,6 +154,10 @@ def _compare(q, candidates):
             return "status", same[0], "Listed inventory is not proof of deployment"
         if all(_status_issue(_clause(q), _clause(v)) for _, v in same):
             return "status", same[0], "Check forecast, approval or listing versus realized outcome"
+        if not _FUTURE.search(q.context) and _REAL.search(q.context):
+            for pair in same:
+                if _target_column_value(q, pair[1].context):
+                    return "status", pair, "A target-column metric is presented as achieved performance"
         return None
     if q.unit == "year":
         years = [pair for pair in candidates if pair[1].unit == "year"]
@@ -176,6 +182,25 @@ def _compare(q, candidates):
         if len(explicit) == 1:
             return "unit", explicit[0], "No matching unit in cited measurements"
     return None
+
+
+def _target_column_value(q, excerpt):
+    """Carry a table header's target status only to its own values, not controls."""
+    target_columns = set()
+    targets, controls = [], []
+    for line in re.split(r"\n|(?=#)", excerpt):
+        cells = line.split("|")
+        marked = {i for i, cell in enumerate(cells) if re.search(r"(?i)near[- ]term target|\btarget\b", cell)}
+        if marked and not any(_NUMBER.search(cell) for cell in (cells[i] for i in marked)):
+            target_columns = marked
+            continue
+        if not target_columns:
+            continue
+        for i, cell in enumerate(cells):
+            (targets if i in target_columns else controls).extend(_measures(cell))
+    def same(v):
+        return v.total == q.total and (v.unit == q.unit or not v.unit or not q.unit)
+    return any(same(v) for v in targets) and not any(same(v) for v in controls)
 
 
 _ISO = re.compile(r"\b(?P<year>(?:19|20)\d{2})[-/](?P<month>0?[1-9]|1[0-2])[-/](?P<day>\d{1,2})\b")
@@ -456,6 +481,75 @@ def _complement_supported(measure, excerpts):
     return False
 
 
+_INTERVAL = re.compile(
+    r"(?<![\w.])(\d+(?:,\d{3})*(?:\.\d+)?)(?:\s*(?:to|[-\u2013\u2014])\s*"
+    r"(\d+(?:,\d{3})*(?:\.\d+)?))?\s*(Wh\s*/\s*(?:kg|L)|kWh\s*/\s*kg|GW|TWh|%|kWh)(?![A-Za-z])", re.I)
+
+
+def _document_numeric_flags(body, evidence):
+    """Compare explicit physical baselines, without guessing cell/pack equivalence."""
+    records = []
+    for line in re.split(r"(?im)^#{1,3}\s+References\b", body, maxsplit=1)[0].splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        for sentence in ([line] if line.lstrip().startswith("|") else split_sentences(line)):
+            ids = sorted({int(n) for group in _CITE.findall(sentence) for n in group.split(",")} & evidence.keys())
+            if not ids:
+                continue
+            for match in _INTERVAL.finditer(sentence):
+                low = Decimal(match[1].replace(",", "")); high = Decimal((match[2] or match[1]).replace(",", ""))
+                prefix = re.split(r"[;|]", sentence[:match.start()])[-1][-140:]
+                label = re.search(r"([A-Za-z][A-Za-z -]{1,40}):\s*$", prefix)
+                baseline = bool(label or re.search(r"(?i)\b(?:baseline|control|comparator|conventional|traditional)\b", prefix))
+                words = _label_words(label[1] if label else prefix) - set(
+                    "energy density gravimetric volumetric cells cell batteries battery theoretical ceiling limit current actual commercial best".split())
+                records.append(dict(sentence=sentence.strip(), ids=ids, low=low, high=high,
+                                    unit=re.sub(r"\s+", "", match[3]).lower(), start=match.start(), end=match.end(),
+                                    baseline=baseline, words=words))
+    emitted = set()
+    for row in records:
+        sentence = row["sentence"]
+        ratio = re.search(r"(?i)\b(double|twice|half)\b", sentence)
+        if ratio and not re.search(r"(?i)\b(?:not|never|does not)\s+(?:roughly\s+)?$", sentence[:ratio.start()]):
+            # The metric immediately preceding the ratio is the claimed result.
+            preceding = [r for r in records if r["sentence"] == sentence and r["end"] <= ratio.start()]
+            target = max(preceding, key=lambda r: r["end"]) if preceding else None
+            if target is not row:
+                continue
+            baselines = [r for r in records if r is not row and r["unit"] == row["unit"]
+                         and r["baseline"] and r["low"] > 0]
+            local = [r for r in baselines if r["sentence"] == sentence]
+            object_words = _label_words(sentence[ratio.end():])
+            named = [r for r in baselines if r["words"] & object_words]
+            candidates = local or named or baselines
+            if candidates:
+                base = candidates[0]
+                lower, upper = row["low"] / base["high"], row["high"] / base["low"]
+                expected = Decimal("0.5") if ratio[1].lower() == "half" else Decimal(2)
+                tolerance = expected * (Decimal("0.15") if re.search(r"(?i)roughly|approximately|about", sentence) else Decimal("0.05"))
+                if upper < expected - tolerance or lower > expected + tolerance:
+                    key = (sentence, "document_ratio")
+                    if key not in emitted:
+                        emitted.add(key)
+                        i = row["ids"][0]
+                        yield dict(sentence=sentence, cited_source=i, evidence_excerpt=evidence[i]["excerpt"],
+                                   check_type="document_ratio", issue=f"Explicit baseline implies {lower:.2f}-{upper:.2f}x, not {ratio[1]} ({expected}x). Reconcile the comparison.")
+        if re.search(r"(?i)theoretical.{0,35}(?:ceiling|limit)|upper bound", sentence):
+            for actual in records:
+                if (actual["sentence"] == sentence or actual["unit"] != row["unit"]
+                        or actual["high"] <= row["high"] or not (row["words"] & actual["words"])):
+                    continue
+                if _FUTURE.search(actual["sentence"]) or not re.search(
+                        r"(?i)achiev|reach|top out|current|commercial|actual|contemporary", actual["sentence"]):
+                    continue
+                key = (sentence, "document_ceiling")
+                if key not in emitted:
+                    emitted.add(key); i = row["ids"][0]
+                    yield dict(sentence=sentence, cited_source=i, evidence_excerpt=evidence[i]["excerpt"],
+                               check_type="document_ceiling", issue=f"Reported actual {actual['high']} {row['unit']} exceeds asserted ceiling {row['high']}. Reconcile chemistry, scope and measurement level.")
+                break
+
+
 def quantity_flags(body: str, evidence: dict) -> list[dict]:
     """Flag possible discrepancies. No provider, filesystem or model dependencies."""
     # Publication dates label the citation, not the measurement period.
@@ -582,4 +676,5 @@ def quantity_flags(body: str, evidence: dict) -> list[dict]:
                     i = next(i for i in ids if _MONTH.search(evidence[i]["excerpt"]))
                     flag("date", i, evidence[i]["excerpt"], f"Check month {month} against the cited dates.")
     flags.extend(_document_conflicts(rows, prose, evidence))
+    flags.extend(_document_numeric_flags(body, evidence))
     return flags
