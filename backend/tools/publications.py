@@ -65,18 +65,19 @@ def curate(candidates: list[dict], limit: int, topic: str = "") -> list[dict]:
     strong = sorted((row for row in ranked if row.get("link_status", "ok") == "ok"
                      and authority_rank(row["url"], row.get("title")) <= 2
                      and not off_domain_source(row, topic)), key=priority)
+    if len(strong) == 4 and all(row.get("link_status") == "ok" for row in strong):
+        return strong[:min(limit, MAX_SOURCES)]
     # Reachable secondary sources beat transient mirrors when covering a shortfall.
     primary_urls = {row["url"] for row in strong}
     secondary = sorted((row for row in ranked if row["url"] not in primary_urls), key=priority)
     shortfall = max(0, MIN_SOURCES - len(strong))
-    if len(strong) >= 3:
-        weak_count = 0
-        capped = []
-        for row in secondary:
-            if authority_rank(row["url"], row.get("title")) == 3:
-                if weak_count:
-                    continue
-                weak_count += 1
-            capped.append(row)
-        secondary = capped
+    weak_count = 0
+    capped = []
+    for row in secondary:
+        if authority_rank(row["url"], row.get("title")) == 3:
+            if weak_count:
+                continue
+            weak_count += 1
+        capped.append(row)
+    secondary = capped
     return (strong + secondary[:shortfall])[:min(limit, MAX_SOURCES)]

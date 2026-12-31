@@ -22,6 +22,7 @@ from .bibliography import (
     arxiv_identifier, arxiv_metadata, citation_metadata, crossref_metadata, display_title,
     linked_metadata, source_doi, publication_year, crossref_title_metadata,
     pubmed_identifier, pubmed_summary_metadata, pdf_creation_date, is_presentation, presentation_metadata,
+    academic_publisher, evidence_type, MARKET_DOMAINS,
 )
 from .sentences import split_sentences
 from crewai.tools import tool
@@ -45,7 +46,7 @@ DEFAULT_BLOCKED_DOMAINS = LAST_RESORT_DOMAINS | {
     "quora.com", "x.com", "twitter.com", "reddit.com", "youtube.com",
     "medium.com", "blogspot.com", "wordpress.com", "swiftorial.com",
     "geeksforgeeks.org", "tutorialspoint.com"
-}
+} | MARKET_DOMAINS | {"intelligentliving.co"}
 
 INSTITUTIONAL_DOMAINS = {
     "iea.org", "irena.org", "who.int", "rand.org", "nrel.gov", "eia.gov", "energy.gov",
@@ -72,6 +73,8 @@ BACKFILL_DOMAINS = (
     "nrel.gov", "eia.gov", "energy.gov", "pewresearch.org", "rand.org", "brookings.edu",
     "nature.com", "sciencedirect.com", "springer.com", "ieee.org", "arxiv.org",
     "pmc.ncbi.nlm.nih.gov",
+    "pubmed.ncbi.nlm.nih.gov", "doi.org", "onlinelibrary.wiley.com", "tandfonline.com",
+    "rsc.org", "iopscience.iop.org", "stanford.edu", "mit.edu", "cam.ac.uk", "ox.ac.uk",
 )
 
 
@@ -83,6 +86,10 @@ def registrable_domain(url: str) -> str:
 
 def weak_empirical_source(source: dict, topic: str = "") -> bool:
     """Coding examples are useful for coding tasks, not independent empirical evidence."""
+    if re.search(r"(?i)market\s+size\s*[,/&-]?\s*share\s*(?:&|and)?\s*(?:forecast|report)", source.get("title") or ""):
+        return True
+    if blocked_url(source["url"]):
+        return True
     context = topic or source.get("query") or ""
     if re.search(r"(?i)\b(?:python|programming|coding|software|code generation|source code|compiler|developer tooling|APIs?)\b", context):
         return False
@@ -129,6 +136,8 @@ def rejected_destination(requested: str, result: dict) -> bool:
 def authority_rank(url: str, title: str = "") -> int:
     parsed = urlsplit(url)
     host = (parsed.hostname or "").rstrip(".")
+    if host in {"doi.org", "dx.doi.org"} and source_doi({"url": url}):
+        return 1
     if (matches_domain(host, {"mental-momentum.ai"})
             or (not matches_domain(host, INSTITUTIONAL_DOMAINS)
                 and re.search(r"/[a-z]{2}-[a-z]{2}/[^?#]*(?:statistics|stats)\b", parsed.path, re.I))):
@@ -351,6 +360,8 @@ def grounded_excerpt(summary: str, snippet: str, year: str | None, topic: str = 
     abstract = " ".join(clean_snippet(plain).split())
     abstract = re.sub(r"(?i)^abstract\b[\s:.-]*", "", abstract)
     abstract = re.split(r"(?i)\b(?:related work|references)\s*:", abstract, maxsplit=1)[0].strip()
+    if re.match(r"(?i)^(?:download\b|reference data\b|view (?:full|article)|sign in\b|subscribe\b|navigation\b)", abstract):
+        abstract = ""
     if not abstract:
         return extract_key_sentences(snippet, topic, max_chars=limit)
     label = f"[Primary Abstract | Year: {year or 'unknown'}] "
@@ -411,7 +422,13 @@ def invalid_display_title(value: str) -> bool:
                         r"|\b[A-Z]{2}\s+\d{5}(?:-\d{4})?\b", value)
     spaced_banner = re.fullmatch(r"(?:[A-Za-z]\s+){8,}[A-Za-z]", value)
     footnote_fragment = re.search(r"\b[A-Za-z][A-Za-z-]*[.!?]\d{1,3}\b|\bThese data\s*$", value, re.I)
-    return bool(hostname or address or spaced_banner or footnote_fragment)
+    return bool(hostname or address or spaced_banner or mixed_pdf_banner(value) or footnote_fragment)
+
+
+def mixed_pdf_banner(value: str) -> bool:
+    tokens = re.findall(r"[A-Za-z]+", value)
+    return (len(tokens) >= 8 and sum(len(t) <= 2 for t in tokens) / len(tokens) >= 0.4
+            and sum(len(t) == 1 for t in tokens) >= 5)
 
 
 def clean_title(title: str, url: str, snippet: str = "") -> str:
@@ -717,6 +734,29 @@ def pdf_heading_metadata(lines: list[str], sizes: list[float] | None = None) -> 
     match = re.search(r"(?ims)^\s*abstract\b[\s.:\u2014-]*(.+?)(?=\n\s*(?:key\s*words?|index terms|"
                       r"(?:1\.?|I\.?)?\s*introduction|related work|references)\b|\Z)", "\n".join(lines))
     tags = {"abstract": match[1].strip()} if match else {}
+    months = "January February March April May June July August September October November December"
+    for line in lines[:40]:
+        compact = re.sub(r"\s+", "", line)
+        date = re.search(r"(?i)(" + "|".join(months.split()) + r")((?:19|20)\d{2})\b", compact)
+        if date and (re.search(r"(?i)issue\d", compact) or re.fullmatch(date[0], compact, re.I)):
+            tags.update(publication_date=date[1].title() + " " + date[2], year_provenance="explicit_document_date")
+    if any(mixed_pdf_banner(line) for line in lines[:40]):
+        # Inspect display-sized headings even if the text layer puts Introduction first.
+        candidates = sorted(range(min(40, len(lines))), key=lambda i: -(sizes[i] if sizes else 0))
+        for i in candidates:
+            line = lines[i].strip()
+            if not 2 <= len(line.split()) <= 25 or re.match(r"(?i)^(?:abstract|introduction|references)\b", line):
+                continue
+            if not clean_title(line, ""):
+                continue
+            for j in range(i + 1, min(i + 4, len(lines))):
+                if not sizes or not sizes[i] or not 0.9 <= sizes[j] / sizes[i] <= 1.1:
+                    break
+                if not clean_title(lines[j], "") or lines[j].endswith("."):
+                    break
+                line += " " + lines[j].strip()
+            tags["title"] = clean_title(line, "")
+            break
     subject = next((re.sub(r"(?i)^\s*(?:RE|Subject)\s*:\s*", "", line).strip()
                     for line in lines[:40] if re.match(r"(?i)^\s*(?:RE|Subject)\s*:", line)), None)
     if subject and not invalid_display_title(subject):
@@ -1001,9 +1041,11 @@ async def check_candidates(candidates: list[dict], audit: dict | None = None, *,
         host = (urlsplit(item["url"]).hostname or "").lower()
         pdf = urlsplit(item["url"]).path.lower().endswith(".pdf")
         institutional = matches_domain(host, {"edu", "ac.uk", "gov", "gov.in", "edu.au"})
-        if ((pdf and (institutional or len(title.split()) >= 5) or pmid)
+        publisher = academic_publisher(item["url"])
+        if ((pdf and (institutional or len(title.split()) >= 5) or pmid or publisher)
                 and len(title.split()) >= 3
-                and (not publication_year({**record, **metadata}) or not metadata.get("doi"))):
+                and (not publication_year({**record, **metadata}) or not metadata.get("doi")
+                     or (publisher and not metadata.get("author")))):
             async with slots:
                 try:
                     registered = await asyncio.wait_for(_lookup_title(session, title), timeout=3)
@@ -1024,6 +1066,7 @@ async def check_candidates(candidates: list[dict], audit: dict | None = None, *,
         if not title:
             title = clean_title(item.get("title"), item["url"], item.get("snippet"))
         item.update(title=title, citation_metadata=metadata)
+        item["evidence_type"] = evidence_type(item)
         if metadata.get("doi"):
             item["publication_ids"] = set(item.get("publication_ids", ())) | {metadata["doi"].lower()}
         return item
