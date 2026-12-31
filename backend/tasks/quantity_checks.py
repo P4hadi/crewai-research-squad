@@ -19,7 +19,7 @@ _NUMBER = re.compile(
     r"GPU[ -]?hours?\b|GPUs?\b|chips?\b|parameters?\b|rupees?\b|USD\b|INR\b))?", re.I)
 _OPERATORS = {
     "no less than": ">=", "not less than": ">=", "no more than": "<=", "not greater than": "<=",
-    "over": ">", "exceeded": ">", "exceeds": ">", "exceeding": ">", "less than": "<", "below": "<", "up to": "<=", "at most": "<=",
+    "surpassed": ">", "over": ">", "exceeded": ">", "exceeds": ">", "exceeding": ">", "less than": "<", "below": "<", "up to": "<=", "at most": "<=",
     "greater than": ">", "more than": ">", "above": ">", "at least": ">=",
     "\u2264": "<=", "\u2265": ">=",
 }
@@ -554,6 +554,18 @@ def _document_numeric_flags(body, evidence):
                 break
 
 
+_SAMPLE_COUNT = re.compile(r"\bn\s*=\s*(\d{1,3}(?:,\d{3})+|\d+)(?!\w|[,.]\d)", re.I)
+_SAMPLE_UNIT = r"(?:participants?|patients?|households?|studies|cases?|plots?|sites?|trials?|subjects?|respondents?)"
+
+
+def _sample_supported(value: int, excerpt: str) -> bool:
+    count = rf"(?<![\d,.])(?:{value}|{value:,})(?!\d|[,.]\d)"
+    return bool(re.search(
+        rf"(?i)(?:\bn\s*=\s*|\bsample size\s*(?:of|:|=)?\s*|"
+        rf"\b{_SAMPLE_UNIT}\s*[:=]\s*){count}\b|{count}\s+(?:eligible |enrolled |participating )?{_SAMPLE_UNIT}\b",
+        excerpt))
+
+
 def quantity_flags(body: str, evidence: dict) -> list[dict]:
     """Flag possible discrepancies. No provider, filesystem or model dependencies."""
     # Publication dates label the citation, not the measurement period.
@@ -588,6 +600,11 @@ def quantity_flags(body: str, evidence: dict) -> list[dict]:
                                       evidence_excerpt=excerpt, issue=issue, check_type=kind))
                     seen.add((kind, source, issue))
 
+            for sample in _SAMPLE_COUNT.finditer(sentence):
+                value = int(sample[1].replace(",", ""))
+                if value >= 1000 and not any(_sample_supported(value, evidence[i]["excerpt"]) for i in ids):
+                    flag("unsupported_sample_size", ids[0], evidence[ids[0]]["excerpt"],
+                         f"N={value:,} lacks an explicit sample denominator. Remove unsupported N and preserve the source unit.")
             for conduct in re.finditer(r"\bconducted\s+in\s+((?:19|20)\d{2})\b", sentence, re.I):
                 for i in ids:
                     if conduct[1] == years.get(i) and not _conduct_year_supported(evidence[i]["excerpt"], conduct[1]):

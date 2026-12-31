@@ -47,6 +47,13 @@ def strip_prose_footnotes(text: str) -> str:
 
 
 METHODOLOGY_RULES = """
+For multi-pillar topics, include every requested pillar with approved numeric
+outcomes in the comparison table, maximum two rows per pillar. State evidence
+gaps in prose. Capacity is not generation efficiency. Preserve exact model
+geography and baseline, tariff conditions, currency and benchmark year.
+Preserve "no significant difference" verbatim. Report N only for a documented
+sample. Never infer it from acreage, capacity or population totals, or invent
+plant-count equivalents. Label coursework and extension summaries as secondary.
 For university_news and institutional_portal summaries, keep each underlying
 study's authors, location, sample size, period and metric scope together. Never
 merge different studies in a claim or table row. Use at most one row per secondary

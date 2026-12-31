@@ -16,7 +16,8 @@ ACADEMIC_PUBLISHERS = {
 MARKET_DOMAINS = {"dataintelo.com", "grandviewresearch.com", "mordorintelligence.com",
                   "fortunebusinessinsights.com", "precedenceresearch.com"}
 EVIDENCE_TYPES = {"peer_reviewed_article", "preprint", "institutional_report",
-                  "industry_article", "market_report", "presentation", "university_news", "institutional_portal"}
+                  "industry_article", "market_report", "presentation", "university_news", "institutional_portal",
+                  "coursework", "extension_summary"}
 
 
 def academic_publisher(url: str) -> bool:
@@ -27,6 +28,12 @@ def academic_publisher(url: str) -> bool:
 def summary_type(url: str, title: str = "") -> str | None:
     parsed = urlsplit(url)
     host = (parsed.hostname or "").lower().rstrip(".")
+    if host.endswith((".edu", ".ac.uk", ".edu.au")):
+        path = unquote(parsed.path)
+        if re.search(r"/(?:(?:courses?|students?)(?:/|$)|~)", path, re.I):
+            return "coursework"
+        if host.startswith("extension.") or ".extension." in host:
+            return "extension_summary"
     if host.endswith((".edu", ".ac.uk")) and (
             re.search(r"/(?:news|bcnews|press|stories)(?:/|$)", parsed.path, re.I)
             or host.startswith(("news.", "press.", "stories."))):
@@ -556,7 +563,12 @@ def bibtex_entry(source: dict, used_keys: set[str] | None = None) -> str:
     elif kind.endswith("thesis") and meta.get("institution"):
         fields["school"] = _tex(meta["institution"])
     elif meta.get("institution"):
-        fields["institution"] = _tex(meta["institution"])
+        institution = meta["institution"].strip()
+        # An academic department alone does not identify the preprint publisher.
+        if not (arxiv_identifier(row) or "arxiv.org" in row["url"].lower()) or re.fullmatch(
+                r"(?:University of |Institute of |(?:[\w.-]+ ){1,7}(?:University|Institute|Laboratory|Laboratories)\b)"
+                r"[\w .&'-]*", institution):
+            fields["institution"] = _tex(institution)
     if kind == "techreport" and row.get("number"):
         fields["number"] = _tex(row["number"])
     if meta.get("publisher"):
