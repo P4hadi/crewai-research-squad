@@ -1,9 +1,11 @@
+import json
 import streamlit as st
 import requests
 import time
 import os
 import re
 from datetime import datetime, timezone
+from session_ui import record_phase, reset_execution, verification_label
 
 st.set_page_config(
     page_title="Autonomous Research Assistant",
@@ -60,6 +62,7 @@ st.sidebar.title("📚 Research History")
 # Move "New Investigation" to the TOP
 if st.sidebar.button("➕ New Investigation", use_container_width=True):
     st.session_state.session_id = None
+    reset_execution(st.session_state, None)
     st.rerun()
 
 st.sidebar.divider()
@@ -74,6 +77,7 @@ for s in sessions:
     status_emoji = "✅" if s['status'] == 'completed' else "⏳"
     if st.sidebar.button(f"{status_emoji} {s['topic'][:20]}...", key=f"h_{s['id']}", use_container_width=True):
         st.session_state.session_id = s['id']
+        reset_execution(st.session_state, s['id'])
         st.rerun()
 
 # Logic
@@ -92,6 +96,7 @@ if st.session_state.get("session_id") is None:
                 st.error("Could not start the investigation. Check the backend connection and try again.")
             else:
                 st.session_state.session_id = session_id
+                reset_execution(st.session_state, session_id)
                 st.rerun()
         else:
             st.warning("Please enter a topic.")
@@ -107,6 +112,7 @@ else:
         st.error(f"⚠️ Could not reach backend at {BACKEND_URL}:\n\n{e}")
         st.stop()
     status = data['status']
+    phase_label = record_phase(st.session_state, session_id, status)
 
     st.header(f"Investigation: {data['topic']}")
 
@@ -150,6 +156,8 @@ else:
         # Render the report from the API response (source of truth), NOT a local file path,
         # which may be missing or stale inside the frontend container (Session 36 blank bug).
         report_content = data.get("final_report") or ""
+        review = data.get("claim_verification") or {}
+        state = review.get("review_status", "review_unavailable")
         if status == "completed" and report_content.strip():
             # Exclude raw URLs in References section from word count
             body_only = re.split(r'\n#{2,3}\s*References', report_content, flags=re.IGNORECASE)[0]
@@ -157,7 +165,8 @@ else:
             st.markdown(f"📄 **{word_count} words**")
             col_dl1, col_dl2, col_dl3 = st.columns(3)
             with col_dl1:
-                st.download_button("📄 MD", report_content, file_name="review.md", use_container_width=True)
+                draft_md = f"<!-- review_status: {state} -->\n\n{report_content}"
+                st.download_button("📄 MD", draft_md, file_name="review.md", use_container_width=True)
             with col_dl2:
                 bib_path = output_path.replace(".md", ".bib")
                 if os.path.exists(bib_path):
@@ -181,8 +190,10 @@ else:
                     except requests.exceptions.RequestException as e:
                         st.error(f"⚠️ Could not reach backend for PDF export:\n\n{e}")
 
-    # Live Logging & Document Stream
-    log_file = "output/crew_execution.log"
+    if status not in ("completed", "failed"):
+        st.caption(phase_label)
+    elif status == "failed":
+        st.error(phase_label)
 
     if status == "completed":
         # Integrity dashboard (2B): deterministic metrics computed by the backend from final_report
@@ -207,35 +218,34 @@ else:
             with m4:
                 st.metric("Body Word Count", f"{metrics.get('body_word_count', 0)} words")
             st.write("---")
-        with st.expander("Semantic Claim Verification"):
-            review = data.get("claim_verification") or {}
-            score = review.get("score")
-            if score is None:
-                st.info("No verification score available for this report.")
+        with st.expander(verification_label(review), expanded=False):
+            if state == "completed":
+                st.success("Review completed")
+            elif state == "needs_review":
+                st.warning("Needs review")
+            elif status == "completed":
+                st.warning("Review unavailable")
             else:
-                st.metric("Evidence review", f"{score:g}/10")
-                if review.get("status") == "passed":
-                    st.success("Score meets 9/10 with no material errors flagged.")
-                else:
-                    st.warning("Review recommended before publication.")
+                st.info("Waiting for a draft.")
+            if review.get("score") is not None:
+                st.metric("Evidence review", f"{review['score']:g}/10")
             if review.get("message"):
                 st.caption(review["message"])
-            for claim in review.get("flagged_claims", []):
-                st.text(claim["sentence"])
-                if claim.get("cited_source"):
-                    st.write(f"Source [{claim['cited_source']}]")
-                else:
-                    st.write("Evidence from an uncited approval")
-                st.text(claim["evidence_excerpt"])
-                st.text(claim["issue"])
-                st.divider()
-        with st.expander("📝 Execution Logs", expanded=False):
-            if os.path.exists(log_file):
-                with open(log_file, "r", encoding="utf-8", errors="replace") as f:
-                    logs = f.read()
-                st.code(logs[-3000:], language="text")
-            else:
-                st.write("No logs available.")
+            if status == "completed":
+                metadata = {key: review.get(key) for key in ("score", "finding_count", "diagnostics")}
+                metadata["review_status"] = state
+                st.download_button("Download review metadata", json.dumps(metadata, indent=2),
+                                   file_name=f"session_{session_id}_review.json", mime="application/json")
+            for i, claim in enumerate(review.get("flagged_claims", []), 1):
+                source = claim.get("cited_source")
+                label = f"Source [{source}]" if source else "Uncited approval"
+                with st.popover(f"{i}. {label} - {claim.get('check_type', 'Evidence check')}"):
+                    st.text(claim["sentence"])
+                    st.text(claim["issue"])
+                    st.text(claim["evidence_excerpt"])
+            if metadata["diagnostics"]:
+                with st.expander("Technical Diagnostics JSON", expanded=False):
+                    st.json(metadata["diagnostics"])
         if status == "completed":
             # Render from the API final_report (source of truth), not a local file path.
             report_content = data.get("final_report") or ""
@@ -252,24 +262,14 @@ else:
                     st.markdown(clean_streamed)
                 else:
                     st.error("⚠️ Report content is missing. Please reload or re-run the investigation.")
-    else:
-        col1, col2 = st.columns([1, 2.2])
-        with col1:
-            with st.expander("📝 Live Execution Logs", expanded=True):
-                if os.path.exists(log_file):
-                    with open(log_file, "r", encoding="utf-8", errors="replace") as f:
-                        logs = f.read()
-                    st.code(logs[-3000:], language="text")
-                else:
-                    st.write("Awaiting logs...")
-        with col2:
-            with st.expander("⚡ Live Document Stream", expanded=True):
-                if os.path.exists(output_path):
-                    with open(output_path, "r", encoding="utf-8", errors="replace") as f:
-                        streamed_content = f.read()
-                    st.markdown(streamed_content)
-                else:
-                    st.info("Document drafting stream will appear here once the Writer agent begins synthesis...")
+    elif status == "writing":
+        with st.expander("Live Document Stream", expanded=True):
+            if os.path.exists(output_path):
+                with open(output_path, "r", encoding="utf-8", errors="replace") as f:
+                    streamed_content = f.read()
+                st.markdown(streamed_content)
+            else:
+                st.info("The draft will appear here when writing begins.")
 
     if status == "awaiting_approval":
         st.warning("⚖️ **Action Required**: Approve sources.")
@@ -277,18 +277,28 @@ else:
         if not sources:
             st.error("⚠️ No sources found. The search returned zero valid results. Please try a different topic.")
         else:
-            target = sources[0].get("target_sources", 10)
+            minimum = sources[0].get("min_sources", 5)
+            maximum = sources[0].get("max_sources", 10)
             stronger = sum(s.get("authority_tier", "").startswith(("Tier 1", "Tier 2")) for s in sources)
-            st.caption(f"{len(sources)} sources found / Target {target} / {stronger} institutional or trade/research")
+            st.caption(f"{len(sources)} curated sources, including {stronger} institutional or research sources")
             approved_ids = []
             for s in sources:
                 tier = s.get("authority_tier", "Tier 3: Secondary")
                 label = f"**{tier}** {s['title']} ({s['url']})"
 
+                if s.get("link_status") == "bot_blocked":
+                    label += " (automated access blocked)"
+                elif s.get("link_status") == "unreachable_transient":
+                    label += " (temporarily unreachable)"
+
                 if st.checkbox(label, value=True, key=s['id']):
                     approved_ids.append(s['id'])
 
-            st.caption("🎓 Academic/Gov | 🏛️ Trusted Publisher | 🌐 Wikipedia")
+            st.markdown(f"**Selected {len(approved_ids)} of {minimum}\u2013{maximum} target sources**")
+            if 0 < len(approved_ids) < minimum:
+                st.caption("With a smaller selection the Writer must cite every approved source.")
+            elif len(approved_ids) > maximum:
+                st.warning(f"Choose at most {maximum} sources.")
 
             st.write("---")
             special_instructions = st.text_area(
@@ -299,21 +309,29 @@ else:
 
             c1, c2 = st.columns(2)
             with c1:
-                if st.button("🚀 Finalize & Synthesize", use_container_width=True):
-                    requests.post(
+                if st.button("🚀 Finalize & Synthesize", use_container_width=True,
+                             disabled=not 1 <= len(approved_ids) <= maximum):
+                    approval = requests.post(
                         f"{BACKEND_URL}/sessions/{session_id}/approve",
                         json={
                             "approved_source_ids": approved_ids,
-                            "rejected_source_ids": [],
+                            "rejected_source_ids": [s["id"] for s in sources if s["id"] not in approved_ids],
                             "special_instructions": special_instructions if special_instructions.strip() else None
                         },
                         timeout=10
                     )
-                    st.rerun()
+                    if approval.ok:
+                        st.rerun()
+                    else:
+                        st.error(f"Source approval failed (HTTP {approval.status_code}).")
             with c2:
                 if st.button("🔄 Reload / Search Different Sources", use_container_width=True):
                     requests.post(f"{BACKEND_URL}/sessions/{session_id}/reload", timeout=10)
                     st.rerun()
-    elif status not in ("completed", "failed"):
+    with st.expander("Execution Logs", expanded=False):
+        st.caption(f"Session {session_id} status events observed in this view.")
+        st.code("\n".join(st.session_state.execution_events), language="text")
+
+    if status not in ("completed", "failed", "awaiting_approval"):
         time.sleep(5)
         st.rerun()

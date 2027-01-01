@@ -16,6 +16,7 @@ from backend.tasks import claim_verifier as verifier
 
 PRIMARY = "gemini/gemini-3.8-flash"
 LITE = "gemini/gemini-3.5-flash-lite"
+GROQ_LARGE = "groq/openai/gpt-oss-120b"
 GROQ = "groq/openai/gpt-oss-20b"
 
 
@@ -30,7 +31,11 @@ def providers(monkeypatch):
     return sleep
 
 
-def test_writer_503_completes_report_on_lite(providers, monkeypatch, tmp_path, caplog):
+@pytest.mark.parametrize("winner,blank,missing", [
+    (LITE, False, False), (GROQ_LARGE, False, False), (GROQ_LARGE, True, False),
+    (GROQ_LARGE, False, True),
+])
+def test_writer_503_completes_report_on_fallback(providers, monkeypatch, tmp_path, caplog, winner, blank, missing):
     session = SimpleNamespace(status="writing")
     db = AsyncMock()
     db.get.return_value = session
@@ -49,8 +54,17 @@ def test_writer_503_completes_report_on_lite(providers, monkeypatch, tmp_path, c
         writer = crew.agents[0]
         assert writer.max_retry_limit == 0
         model = writer.llm.model.removeprefix("gemini/")
+        if model.startswith("openai/"):
+            model = "groq/" + model
         calls.append(model)
-        if not model.endswith("flash-lite"):
+        if blank and model == LITE.removeprefix("gemini/"):
+            return SimpleNamespace(raw="  ", raw_output=None)
+        if missing and model == LITE.removeprefix("gemini/"):
+            error = RuntimeError("Configured model missing")
+            error.status_code = 404
+            error.body = {"error": {"code": "model_not_found"}}
+            raise error
+        if model != winner.removeprefix("gemini/"):
             raise RuntimeError("503 UNAVAILABLE: currently experiencing high demand")
         assert "Approved evidence" in inputs["approved_sources"]
         return "# Study\n\n## Abstract\n\nFindings [1]."
@@ -59,7 +73,10 @@ def test_writer_503_completes_report_on_lite(providers, monkeypatch, tmp_path, c
     source = {"url": "https://example.edu/item", "title": "Evidence for study", "snippet": "Approved evidence"}
     asyncio.run(main.run_writing_phase_task(42, "Study", [source]))
     assert session.status == "completed"
-    assert calls == [model.removeprefix("gemini/") for model in (PRIMARY, PRIMARY, LITE)]
+    expected = [PRIMARY, PRIMARY, LITE]
+    if winner == GROQ_LARGE:
+        expected.append(GROQ_LARGE)
+    assert calls == [model.removeprefix("gemini/") for model in expected]
     providers.assert_called_once_with(5)
     assert f"falling back to {LITE}" in caplog.text
     assert session.final_report.count("## References") == 1
@@ -71,10 +88,12 @@ def test_writer_503_completes_report_on_lite(providers, monkeypatch, tmp_path, c
                                    RuntimeError("UNAVAILABLE"), RuntimeError("timed out")])
 @pytest.mark.parametrize("prompt", [verifier.REVIEW_PROMPT, verifier.REPAIR_PROMPT])
 def test_verification_calls_switch_immediately(providers, monkeypatch, error, prompt):
-    complete = Mock(side_effect=[error, "ok"])
+    reply = '{"score":9,"material_errors":[]}' if prompt == verifier.REVIEW_PROMPT else "ok"
+    complete = Mock(side_effect=[error, reply])
     monkeypatch.setattr(verifier, "_complete", complete)
     primary = GROQ if prompt == verifier.REVIEW_PROMPT else PRIMARY
-    assert verifier._ask(primary, prompt, {"fixture": 1}) == "ok"
+    result = verifier._ask(primary, prompt, {"report": "Draft", "sources": {}})
+    assert result == (verifier.Review(score=9, material_errors=[]) if prompt == verifier.REVIEW_PROMPT else "ok")
     assert [call.args[0] for call in complete.call_args_list] == [primary, LITE]
     providers.assert_not_called()
 
@@ -103,3 +122,35 @@ def test_custom_chain_uses_groq_after_gemini_quota(providers, monkeypatch):
     assert agents.with_model_fallback("Writer", PRIMARY, complete) == "done"
     assert [call.args[0] for call in complete.call_args_list] == [PRIMARY, GROQ]
     providers.assert_not_called()
+
+
+@pytest.mark.parametrize("message", ["returned no content", "None or empty response", "RateLimitError"])
+def test_empty_or_rate_limited_writer_advances(providers, message):
+    call = Mock(side_effect=[RuntimeError(message), "report"])
+    assert agents.with_model_fallback("Writer", PRIMARY, call) == "report"
+    assert [args.args[0] for args in call.call_args_list] == [PRIMARY, LITE]
+
+
+def test_groq_writer_options(providers, monkeypatch):
+    llm = Mock()
+    monkeypatch.setattr(agents, "LLM", llm)
+    agents.get_writer_llm(GROQ)
+    assert llm.call_args.kwargs["reasoning_effort"] == "low"
+    assert llm.call_args.kwargs["max_tokens"] == 4096
+    agents.get_writer_llm(GROQ_LARGE)
+    assert llm.call_args.kwargs["reasoning_effort"] == "low"
+    monkeypatch.delenv("GEMINI_API_KEY")
+    assert agents.writer_model() == GROQ_LARGE
+
+
+def test_groq_evidence_budget_preserves_each_id_and_original(providers):
+    snippet = " ".join(f"{i}.12%" for i in range(160))
+    rows = [dict(citation_num=i, title=f"Study {i}", url=f"https://{i}.edu/abc", snippet=snippet)
+            for i in range(1, 11)]
+    for model in (GROQ_LARGE, GROQ):
+        evidence = main.writer_evidence(rows, model)
+        assert main.litellm.token_counter(model="gpt-4", text=evidence) <= 2500
+        assert all(f"[{i}] **Study {i}**" in evidence for i in range(1, 11))
+        assert evidence.count("Snippet: 0.12%") == 10
+        assert rows[-1]["snippet"] == snippet
+    assert rows[-1]["url"] in main.writer_evidence(rows, PRIMARY)

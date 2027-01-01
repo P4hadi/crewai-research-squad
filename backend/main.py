@@ -31,22 +31,36 @@ from backend.tools.search_tools import (
     APIFY_TIMEOUT_SECONDS,
     APIFY_MAX_URLS,
     search_pool,
+    blocked_url,
     authority_tier,
     authority_rank,
+    check_candidates,
+    topic_pillars,
+    pillar_matches,
+    pillar_outcome_supported,
+    off_domain_source,
+    BACKFILL_DOMAINS,
+    weak_empirical_source,
     clean_title as _clean_title,
     clean_snippet,
     LAST_RESORT_DOMAINS,
     matches_domain,
+    MIN_SOURCES,
+    MAX_SOURCES,
     WRITER_SNIPPET_CHARS,
     apify_session,
     enrich_snippet,
     search_tavily_results,
+    research_topic,
 )
 from datetime import datetime, timezone
+from .tools.bibliography import bibtex_entry, lead_author, publication_year, evidence_type
+import subprocess
+import tempfile
 from .models import SessionCreate, SourceResponse, SourceApprove, SessionStatus
 from .tasks.crew_tasks import NUMERIC_CITATION, citation_ids, prose_word_count
 from .tools.publications import curate
-from .tasks.claim_verifier import verify_and_repair
+from .tasks.claim_verifier import review_metadata, verify_and_repair
 from .crew import HierarchicalResearchCrew
 from .agents.crew_agents import get_research_llm, log_provider_split, with_model_fallback, writer_model
 from pathlib import Path
@@ -59,7 +73,7 @@ from dotenv import load_dotenv
 logger = logging.getLogger(__name__)
 
 load_dotenv()
-TARGET_SOURCES = max(1, int(os.getenv("TARGET_SOURCES", "10")))
+TARGET_SOURCES = min(MAX_SOURCES, max(MIN_SOURCES, int(os.getenv("TARGET_SOURCES", "10"))))
 TOKEN_SAVER_MODE = os.getenv("TOKEN_SAVER_MODE", "true").lower() == "true"
 
 
@@ -87,20 +101,39 @@ def compact_citations(body: str, sources: list[dict], verification: dict) -> tup
     """Map approved IDs to first-use order after the verifier has finished editing."""
     mapping = {}
 
-    def replace_group(match):
+    def replace_group(match, *, register=True):
         numbers = [int(value) for value in match[1].split(",")]
         for number in numbers:
             if not 1 <= number <= len(sources):
                 raise ValueError(f"Unapproved citation [{number}]")
-            mapping.setdefault(number, len(mapping) + 1)
-        return "[" + ", ".join(str(mapping[n]) for n in numbers) + "]"
+            if register:
+                mapping.setdefault(number, len(mapping) + 1)
+        return "[" + ", ".join(str(mapping[n]) for n in numbers if n in mapping) + "]"
 
     body = re.split(r"(?im)^#{2,3}\s+References\b", body, maxsplit=1)[0].rstrip()
     body = NUMERIC_CITATION.sub(replace_group, body)
+    # Audit snapshots and UI findings share approved IDs until this single export pass.
+    # Only the retained report can introduce references.
+    diagnostics = verification.setdefault("diagnostics", {})
+    diagnostics.setdefault("failed_attempts", [])
+    for key in ("initial_warnings", "repair_targets", "final_warnings"):
+        for item in diagnostics.get(key, []):
+            item["cited_source"] = mapping.get(item["cited_source"])
     for claim in verification.get("flagged_claims", []):
-        number = claim["cited_source"]
-        claim["cited_source"] = mapping.get(number)
-        claim["sentence"] = NUMERIC_CITATION.sub(replace_group, claim["sentence"])
+        claim["cited_source"] = mapping.get(claim["cited_source"])
+        claim["sentence"] = NUMERIC_CITATION.sub(lambda m: replace_group(m, register=False), claim["sentence"])
+        def remap_issue(match):
+            numbers = [int(n) for n in match[2].split(",")]
+            remapped = [str(mapping[n]) for n in numbers if n in mapping]
+            return match[1] + ("[" + ", ".join(remapped) + "]" if remapped else "(not cited)")
+        if "issue" in claim:
+            claim["issue"] = re.sub(r"(?i)(\b(?:source|reference|citation|for|in|from)\s+)\[(\d+(?:\s*,\s*\d+)*)\]",
+                                    remap_issue, claim["issue"])
+            claim["issue"] = re.sub(
+                r"(?i)(\b(?:source|reference)\s+)(\d+)\b(?!\s*/\s*\d)",
+                lambda match: match[1] + (str(mapping[int(match[2])]) if int(match[2]) in mapping else "(not cited)"),
+                claim["issue"])
+
     cited = [dict(sources[old - 1], citation_num=new) for old, new in mapping.items()]
     return body, cited
 
@@ -170,7 +203,7 @@ def _doi_to_url(block: str) -> str:
     return ""
 
 
-def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: set | None = None) -> list[Source]:
+def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: set | None = None, *, topic: str = "") -> list[Source]:
     excluded_urls = excluded_urls or set()
     verified = search_pool()
     sources = []
@@ -220,33 +253,139 @@ def parse_dossier_to_sources(session_id: int, result_str: str, excluded_urls: se
             "title": meta.get("title"),
             "url": url,
             "snippet": meta.get("snippet") or block[:WRITER_SNIPPET_CHARS],
+            "citation_metadata": meta.get("citation_metadata") or {},
+            "link_status": meta.get("link_status"),
             "publication_ids": meta.get("publication_ids", ()),
+            "published_date": meta.get("published_date"),
         })
 
     return [
         Source(session_id=session_id, title=item["title"], url=item["url"],
-               snippet=item["snippet"], status="pending")
-        for item in curate(sources, TARGET_SOURCES)
+               snippet=item["snippet"], publication_year=publication_year({**item, **item["citation_metadata"]}),
+               link_status=item["link_status"], citation_metadata=item["citation_metadata"], status="pending")
+        for item in curate(sources, TARGET_SOURCES, topic)
     ]
 
+
+def _curation_summary(audit: dict, ranked: list[dict], selected: set[str]) -> dict:
+    """Count replacements of failed top slots, excluding unrelated domain/DOI removals."""
+    leaders = {item["url"] for item in ranked[:TARGET_SOURCES]}
+    unavailable = {item["url"] for item in ranked
+                   if item.get("link_status") in {"dead", "unreachable_transient"}}
+    return {
+        **audit,
+        "selected": len(selected),
+        "backfilled": min(len(leaders & unavailable), len(selected - leaders)),
+        "outage_skipped": sum(item.get("link_status") == "unreachable_transient"
+                              and item["url"] not in selected for item in ranked),
+    }
+
+
+def _pillar_supported(pillar: str, sources: list[dict], topic: str = "") -> bool:
+    return any(authority_rank(row["url"], row.get("title")) <= 2
+               and pillar_outcome_supported(pillar, row, topic) for row in sources)
+
+
+async def _check_with_backfill(topic: str, ranked: list[dict], audit: dict | None) -> list[dict]:
+    """Bounded institutional backfill for a source shortfall or missing explicit pillars."""
+    eligible = [row for row in ranked if not weak_empirical_source(row, topic)]
+    checked = await check_candidates(eligible, audit, topic=topic)
+    before_filter = len(checked)
+    checked = [row for row in checked if not weak_empirical_source(row, topic)]
+    rejected = len(ranked) - len(eligible) + before_filter - len(checked)
+    primary = [row for row in checked if row.get("link_status") == "ok"
+               and authority_rank(row["url"], row.get("title")) <= 2 and not off_domain_source(row, topic)]
+    before = len(curate(primary, MAX_SOURCES, topic))
+    selected = curate(checked, MAX_SOURCES, topic)[:5]
+    missing = [pillar for pillar in topic_pillars(topic) if not _pillar_supported(pillar, selected, topic)]
+    off_domain = any(off_domain_source(row, topic) for row in selected)
+    if audit is not None:
+        audit.update(backfill_query_yield=0, backfill_query_ran=False, backfill_query_count=0,
+                     rejected_weak=rejected, pillar_backfill_queries=0)
+    if before >= MIN_SOURCES and not missing and not off_domain:
+        return checked
+
+    # One query per missing pillar (up to four), otherwise one general institutional query.
+    # Domain restrictions are structured API fields so long site: OR lists cannot truncate queries.
+    requests = missing or [""]
+    seen = {row["url"] for row in ranked}
+    root = topic.split(":", 1)[0]
+    for pillar in requests:
+        context = f"{root}: {pillar}" if pillar else topic
+        query = f"{context[:280]} primary study empirical results official institutional data"
+        if audit is not None:
+            audit["backfill_query_ran"] = True
+            audit["backfill_query_count"] += 1
+            audit["pillar_backfill_queries"] += bool(pillar)
+        results = await asyncio.to_thread(search_tavily_results, query, include_domains=BACKFILL_DOMAINS, topic=topic)
+        extra = []
+        for row in results:
+            url = row["url"]
+            if (url not in seen and authority_rank(url, row.get("title")) <= 2
+                    and not weak_empirical_source(row, topic)):
+                extra.append(row)
+                seen.add(url)
+        if extra:
+            counts = {}
+            additions = await check_candidates(extra, counts, topic=topic)
+            checked.extend(additions)
+            ranked.extend(extra)
+            if audit is not None:
+                for key, value in counts.items():
+                    audit[key] = audit.get(key, 0) + value
+    if audit is not None:
+        healthy = [row for row in checked if row.get("link_status") == "ok"
+                   and authority_rank(row["url"], row.get("title")) <= 2]
+        audit["backfill_query_yield"] = max(0, len(curate(healthy, MAX_SOURCES, topic)) - before)
+    healthy_strong = [row for row in checked if row.get("link_status") == "ok"
+                      and authority_rank(row["url"], row.get("title")) <= 2
+                      and not off_domain_source(row, topic)]
+    if len(curate(healthy_strong, MAX_SOURCES, topic)) == 4:
+        checked = healthy_strong  # Return four strong sources after backfill, not a padded fifth.
+    # Keep explicit pillar representatives ahead of redundant candidates so a full
+    # ten-source pool does not discard the new evidence merely because it arrived last.
+    representatives = []
+    for pillar in topic_pillars(topic):
+        representative = next((row for row in checked if row.get("link_status") == "ok"
+                               and authority_rank(row["url"], row.get("title")) <= 2
+                               and not weak_empirical_source(row, topic)
+                               and _pillar_supported(pillar, [row], topic)), None)
+        if representative is not None and representative not in representatives:
+            representatives.append(representative)
+    return representatives + [row for row in checked if row not in representatives]
+
+
 async def run_research_phase_task(session_id: int, topic: str):
+    audit = {}
     async with AsyncSessionLocal() as db:
         success = False
         try:
             if TOKEN_SAVER_MODE:
                 # â”€â”€ Token-Saver Mode Phase 1: 1 Planner LLM call + deterministic Python â”€â”€â”€â”€â”€â”€
-                result_str = await _run_research_phase_token_saver(topic)
-                sources = parse_dossier_to_sources(session_id, result_str, excluded_urls=EXCLUDED_SEARCH_URLS)
+                with apify_session(), research_topic(topic):
+                    result_str = await _run_research_phase_token_saver(topic, audit)
+                    sources = parse_dossier_to_sources(session_id, result_str, excluded_urls=EXCLUDED_SEARCH_URLS, topic=topic)
             else:
                 crew = HierarchicalResearchCrew(Path(__file__).resolve().parent.parent)
-                with apify_session():
+                with apify_session(), research_topic(topic):
                     result = await asyncio.to_thread(crew.run_research_phase, topic)
-                    sources = parse_dossier_to_sources(session_id, str(result), excluded_urls=EXCLUDED_SEARCH_URLS)
+                    # Crew searches can contain verified alternates outside the dossier.
+                    pool = search_pool()
+                    pool_rows = [dict(meta, url=url) if isinstance(meta, dict) else {"title": meta, "url": url}
+                                 for url, meta in pool.items()]
+                    checked = await _check_with_backfill(topic, pool_rows, audit)
+                    pool.clear()
+                    pool.update((row["url"], row) for row in checked)
+                    sources = parse_dossier_to_sources(session_id, str(result), excluded_urls=EXCLUDED_SEARCH_URLS, topic=topic)
+
+                    audit.update(_curation_summary(audit, pool_rows, {s.url for s in sources}))
 
             session = await db.get(ResearchSession, session_id)
             if not session:
                 return
 
+            # Persist before approval so a restart or a later verifier failure retains the audit.
+            session.claim_verification = {"diagnostics": {"liveness_summary": audit}}
             db.add_all(sources)
             await db.commit()
             success = True
@@ -278,7 +417,7 @@ async def run_research_phase_task(session_id: int, topic: str):
             await db.commit()
 
 
-async def _run_research_phase_token_saver(topic: str) -> str:
+async def _run_research_phase_token_saver(topic: str, audit: dict | None = None) -> str:
     """Plan once, rank Tavily results in Python, then enrich only the leaders."""
     raw_planner = await asyncio.to_thread(_run_planner, topic)
     queries = _parse_planner_queries(raw_planner, topic)
@@ -287,16 +426,13 @@ async def _run_research_phase_token_saver(topic: str) -> str:
     candidates = []
     seen_urls = set()
     for query in queries:
-        results = await asyncio.to_thread(search_tavily_results, query)
+        results = await asyncio.to_thread(search_tavily_results, query, topic=topic)
         for candidate in results:
             if candidate["url"] in seen_urls:
                 continue
             seen_urls.add(candidate["url"])
             candidates.append(candidate)
 
-    # A single fallback search is allowed only when all five searches came up empty.
-    if not candidates:
-        candidates = await asyncio.to_thread(search_tavily_results, topic, last_resort=True)
     preferred = [c for c in candidates if not matches_domain(c["domain"], LAST_RESORT_DOMAINS)]
     if preferred:
         candidates = preferred
@@ -313,31 +449,36 @@ async def _run_research_phase_token_saver(topic: str) -> str:
             score += 2
         if any(sym in c["snippet"] for sym in ['%', 'â‚¹', 'Rs', '$', 'â‚¬']):
             score += 3
-        return -authority_rank(c["url"]), score
+        return -authority_rank(c["url"], c["title"]), score
 
     candidates.sort(key=score_candidate, reverse=True)
+    ranked = candidates
+    candidates = await _check_with_backfill(topic, ranked, audit)
     # Collapse mirrors before spending crawl slots or applying the publisher cap.
-    top_sources = curate(candidates, TARGET_SOURCES)
+    top_sources = curate(candidates, TARGET_SOURCES, topic)
 
     if os.getenv("APIFY_API_TOKEN", "").strip():
         # Dispatch one page at a time so a 402 can prevent the next paid run.
-        with apify_session() as blocked:
-            for source in top_sources[:APIFY_MAX_URLS]:
-                await _enrich_source(source)
-                if blocked.is_set():
-                    break
+        reachable = [row for row in top_sources if row["link_status"] == "ok"]
+        for source in reachable[:APIFY_MAX_URLS]:
+            await _enrich_source(source)
 
         # Enrichment can reveal a shared DOI. Refill from the original pool.
-        top_sources = curate(top_sources + candidates, TARGET_SOURCES)
+        top_sources = curate(top_sources + candidates, TARGET_SOURCES, topic)
 
+    if audit is not None:
+        audit.update(_curation_summary(audit, ranked, {item["url"] for item in top_sources}))
     lines = []
     for i, c in enumerate(top_sources, 1):
         snippet = c["snippet"]
         title = c["title"]
-        VERIFIED_SEARCH_SOURCES[c["url"]] = {
+        search_pool()[c["url"]] = VERIFIED_SEARCH_SOURCES[c["url"]] = {
             "title": title,
             "snippet": snippet,
             "publication_ids": c["publication_ids"],
+            "published_date": c.get("published_date"),
+            "link_status": c.get("link_status"),
+            "citation_metadata": c.get("citation_metadata", {}),
         }
         VERIFIED_SEARCH_URLS.add(c["url"])
         lines.append(
@@ -420,7 +561,101 @@ def _parse_planner_queries(raw: str, topic: str) -> list[str]:
         if q.casefold() not in seen:
             seen.add(q.casefold())
             deduped.append(q)
-    return deduped[:5]
+    reserved = [f"{topic} primary study technical paper", f"{topic} official institutional release data"]
+    reserved_terms = {q.casefold() for q in reserved}
+    pillars = [f"{topic.split(':', 1)[0]} {pillar} primary empirical data" for pillar in topic_pillars(topic)]
+    available = pillars + [q for q in deduped if q.casefold() not in reserved_terms]
+    return list(dict.fromkeys(available))[:3] + reserved
+
+
+GROQ_EVIDENCE_TOKENS = 2300
+
+
+def writer_evidence(sources: list[dict], model: str) -> str:
+    """Budget the entire Groq evidence block without altering approval snapshots."""
+    if not sources:
+        return "No citable sources with real URLs were approved."
+
+    def render(limit: int, compact: bool) -> str:
+        rows = []
+        for source in sources:
+            title = source["title"][:120] if compact else source["title"]
+            # Python owns the final URLs. Do not spend Groq tokens on long query strings.
+            url = "" if compact else f"\n    URL: {source['url']}"
+            record = {**source, **(source.get("citation_metadata") or {})}
+            year = publication_year(record)
+            lead = lead_author(record)
+            if lead:
+                title = f"{lead} - {title}"
+            rows.append(f"[{source['citation_num']}] **{title}** (publication year: {year or 'unknown'}){url}\n"
+                        f"    Evidence type: {evidence_type(source)}; {authority_tier(source['url'], source['title'])}\n"
+                        f"    Snippet: {source['snippet'][:limit]}")
+        return "\n".join(rows)
+
+    if not model.startswith("groq/"):
+        return render(WRITER_SNIPPET_CHARS, False)
+
+    # LiteLLM's local counter is an estimate across model families. Share the
+    # budget evenly so that late IDs still have evidence after a fallback.
+    low, high = 0, WRITER_SNIPPET_CHARS
+    while low < high:
+        mid = (low + high + 1) // 2
+        block = render(mid, True)
+        if litellm.token_counter(model="gpt-4", text=block) <= GROQ_EVIDENCE_TOKENS:
+            low = mid
+        else:
+            high = mid - 1
+    return render(low, True)
+
+
+def build_commit() -> str | None:
+    revision = os.getenv("BUILD_COMMIT", "")
+    if re.fullmatch(r"[a-fA-F0-9]{7,40}", revision):
+        return revision[:12]
+    try:
+        result = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=Path(__file__).resolve().parent,
+                                capture_output=True, text=True, check=True, timeout=2)
+        return result.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        directory = Path(__file__).resolve().parent.parent / ".git"
+        try:
+            head = (directory / "HEAD").read_text().strip()
+            if head.startswith("ref: refs/"):
+                ref = head[5:]
+                path = directory / ref
+                if path.is_file():
+                    head = path.read_text().strip()
+                else:
+                    head = next((line.split()[0] for line in (directory / "packed-refs").read_text().splitlines()
+                                 if line.endswith(" " + ref)), "")
+            return head[:12] if re.fullmatch(r"[a-fA-F0-9]{40}", head) else None
+        except OSError:
+            return None
+
+
+BUILD_COMMIT = build_commit()
+
+
+def save_final_artifacts(output_file: Path, report: str, sources: list[dict]) -> None:
+    """Stage complete UTF-8 artifacts, then atomically replace each destination."""
+    used_keys = set()
+    bibliography = "\n\n".join(bibtex_entry(source, used_keys) for source in sources)
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    staged = []
+    try:
+        for destination, content in ((output_file, report), (output_file.with_suffix(".bib"), bibliography)):
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="",
+                                             dir=destination.parent, prefix=f".{destination.name}.",
+                                             delete=False) as temporary:
+                staged.append((Path(temporary.name), destination))
+                temporary.write(content)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+        for temporary, destination in staged:
+            os.replace(temporary, destination)
+    finally:
+        for temporary, _ in staged:
+            temporary.unlink(missing_ok=True)
 
 
 async def run_writing_phase_task(session_id: int, topic: str, approved_sources_data: list, special_instructions: str | None = None):
@@ -444,27 +679,23 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
                     s["snippet"] = clean_snippet(s["snippet"])
                     citable_sources.append(s)
 
-            sources_str = "\n".join([
-                f"[{s['citation_num']}] **{s['title']}**\n    URL: {s['url']}\n    Snippet: {s.get('snippet', '')[:WRITER_SNIPPET_CHARS]}"
-                for s in citable_sources
-            ]) or "No citable sources with real URLs were approved."
-
-            def write_report(model: str):
-                return crew.run_writing_phase(
-                    topic, sources_str, output_file, special_instructions,
+            def write_report(model: str) -> str:
+                draft = crew.run_writing_phase(
+                    topic, writer_evidence(citable_sources, model), None, special_instructions,
                     source_count=len(citable_sources), model=model,
                 )
+                if isinstance(draft, str):
+                    text = draft
+                else:
+                    text = getattr(draft, "raw", None) or getattr(draft, "raw_output", None)
+                if not text or not text.strip(" \t\r\n`"):
+                    raise ValueError("Writer returned no content")
+                return text
 
-            writing_output = await asyncio.to_thread(
+            content = await asyncio.to_thread(
                 with_model_fallback, "Writer", writer_model(), write_report, retry=True
             )
-            # A revision can reuse a session ID. The previous file may still
-            # exist even when CrewAI returned a new, validated draft.
-            if isinstance(writing_output, str):
-                content = writing_output
-            else:
-                content = getattr(writing_output, "raw", None) or getattr(writing_output, "raw_output", None)
-            if content and content.strip():
+            if content.strip():
                 # Clean markdown: strip leading/trailing fences or whitespace
                 content = content.strip()
                 content = re.sub(r'^```(?:markdown)?\s*', '', content)
@@ -483,6 +714,15 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
 
                 clean_body, citable_sources = compact_citations(clean_body, citable_sources, verification)
 
+                tier_counts = {f"tier_{rank}": 0 for rank in (1, 2, 3)}
+                for source in citable_sources:
+                    tier = f"tier_{authority_rank(source['url'], source.get('title'))}"
+                    tier_counts[tier] = tier_counts.get(tier, 0) + 1
+                verification.setdefault("diagnostics", {}).update(
+                    git_commit=BUILD_COMMIT, review_status=review_metadata(verification)["review_status"],
+                    source_tier_counts=tier_counts,
+                )
+
                 # Build clean, deterministic IEEE-style References section from actual approved sources
                 ref_lines = ["\n\n## References\n"]
                 for s in citable_sources:
@@ -497,40 +737,10 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
 
                 final_content = clean_body + "\n" + "\n".join(ref_lines) + "\n"
 
-                # Best-effort write to output file â€” a failure here must NOT fail the session.
-                try:
-                    with open(output_file, "w", encoding="utf-8") as f:
-                        f.write(final_content)
-                except Exception as e:
-                    logger.error(f"Could not write output file for session {session_id}: {e}")
+                # Only Python writes report artifacts, after repair and final citation compaction.
+                # A failed export cannot silently produce a "completed" session with stale files.
+                save_final_artifacts(Path(output_file), final_content, citable_sources)
 
-                # NEW: Generate BibTeX file for the approved sources (best-effort)
-                try:
-                    bib_file = str(Path(output_file).with_suffix(".bib"))
-                    bib_entries = []
-                    for s in citable_sources:
-                        title = s.get("title", "Verified Source").strip()
-                        url = s.get("url", "").strip()
-                        num = s.get("citation_num", 1)
-                        if url and url.startswith("http"):
-                            # Create a simple bibtex key: first_word_year_num
-                            clean_title = re.sub(r'[^a-zA-Z0-9]', '', title.split()[0]) if title.split() else "source"
-                            bib_key = f"{clean_title.lower()}_2026_{num}"
-                            entry = (
-                                f"@misc{{{bib_key},\n"
-                                f"  title = {{{title}}},\n"
-                                f"  howpublished = {{\\url{{{url}}}}},\n"
-                                f"  year = {{2026}},\n"
-                                f"  note = {{Accessed: 2026-12-12}}\n"
-                                f"}}"
-                            )
-                            bib_entries.append(entry)
-
-                    if bib_entries:
-                        with open(bib_file, "w", encoding="utf-8") as f:
-                            f.write("\n\n".join(bib_entries))
-                except Exception as e:
-                    logger.error(f"Could not write BibTeX file for session {session_id}: {e}")
             else:
                 raise ValueError("Writer returned no report for this session")
 
@@ -542,6 +752,9 @@ async def run_writing_phase_task(session_id: int, topic: str, approved_sources_d
                 # even if the file write failed or the file isn't visible to the frontend container.
                 if final_content.strip():
                     session.final_report = final_content
+                    saved = (getattr(session, "claim_verification", None) or {}).get("diagnostics", {})
+                    if "liveness_summary" in saved:
+                        verification["diagnostics"]["liveness_summary"] = saved["liveness_summary"]
                     session.claim_verification = verification
                     # Keep Article row in sync (dedupe by session_id)
                     existing_article = await db.execute(
@@ -585,6 +798,9 @@ async def get_session(session_id: int, db: AsyncSession = Depends(get_db)):
     # Audit the stored report against this session's approved sources so old and new completed sessions both report metrics.
     result = await db.execute(select(Source).filter(Source.session_id == session_id))
     payload = SessionStatus.model_validate(session)
+    if session.final_report:
+        review = payload.claim_verification or {}
+        payload.claim_verification = {**review, **review_metadata(review)}
     payload.integrity_metrics = compute_integrity_metrics(
         session.final_report,
         [s for s in result.scalars().all() if s.status == "approved"],
@@ -595,7 +811,8 @@ async def get_session(session_id: int, db: AsyncSession = Depends(get_db)):
 async def get_sources(session_id: int, db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(Source).filter(Source.session_id == session_id))
     return [
-        SourceResponse(**vars(source), authority_tier=authority_tier(source.url), target_sources=TARGET_SOURCES)
+        SourceResponse(**vars(source), authority_tier=authority_tier(source.url, source.title), target_sources=TARGET_SOURCES,
+                       min_sources=MIN_SOURCES, max_sources=MAX_SOURCES)
         for source in result.scalars().all()
         if source.url and source.url.startswith(("http://", "https://"))
     ]
@@ -610,6 +827,7 @@ async def export_session_pdf(session_id: int, db: AsyncSession = Depends(get_db)
     result = await db.execute(select(Source).filter(Source.session_id == session_id))
     approved = [s for s in result.scalars().all() if s.status == "approved"]
     metrics = compute_integrity_metrics(session.final_report, approved)
+    metrics.update(review_metadata(session.claim_verification))
     pdf_bytes = generate_report_pdf(session.topic, session.final_report, metrics)
     return Response(
         content=pdf_bytes,
@@ -651,27 +869,41 @@ async def reload_session(session_id: int, background_tasks: BackgroundTasks, db:
 
 @app.post("/sessions/{session_id}/approve")
 async def approve_sources(session_id: int, data: SourceApprove, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db)):
-    approved_sources_data = []
-    for sid in data.approved_source_ids:
-        source = await db.get(Source, sid)
-        if source:
-            source.status = "approved"
-            approved_sources_data.append({
-                "title": source.title,
-                "snippet": source.snippet,
-                "url": source.url
-            })
-    for sid in data.rejected_source_ids:
-        source = await db.get(Source, sid)
-        if source:
-            source.status = "rejected"
-
+    ids = list(dict.fromkeys(data.approved_source_ids))
+    if not 1 <= len(ids) <= MAX_SOURCES or set(ids).intersection(data.rejected_source_ids):
+        raise HTTPException(status_code=422, detail=f"Select 1 to {MAX_SOURCES} distinct sources without conflicts.")
     session = await db.get(ResearchSession, session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
 
+    approved_sources_data = []
+    # Reject foreign IDs before mutating the approval state.
+    selected = set(ids)
+    rows = {}
+    for sid in dict.fromkeys(ids + data.rejected_source_ids):
+        source = await db.get(Source, sid)
+        if source is None or source.session_id != session_id:
+            raise HTTPException(status_code=422, detail="Invalid source for this session")
+        if sid in selected and blocked_url(source.url):
+            raise HTTPException(status_code=422, detail="Blocked source. Reload or deselect it before approval.")
+        rows[sid] = source
+    for sid, source in rows.items():
+        source.status = "approved" if sid in selected else "rejected"
+        if sid in selected:
+            approved_sources_data.append({
+                **(source.citation_metadata or {}),
+                "publication_year": source.publication_year,
+                "title": source.title,
+                "snippet": source.snippet,
+                "url": source.url,
+            })
+
     session.status = "writing"
-    session.claim_verification = None
+    # Remove any previous draft results, retaining this approval pool's liveness audit.
+    saved = (getattr(session, "claim_verification", None) or {}).get("diagnostics", {})
+    session.claim_verification = (
+        {"diagnostics": {"liveness_summary": saved["liveness_summary"]}} if "liveness_summary" in saved else None
+    )
     session.special_instructions = data.special_instructions
     await db.commit()
 

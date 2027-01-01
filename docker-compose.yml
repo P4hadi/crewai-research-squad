@@ -1,6 +1,10 @@
 services:
   backend:
-    build: .
+    build:
+      context: .
+      args:
+        BUILD_COMMIT: ${BUILD_COMMIT:-}
+    command: ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
       - "8000:8000"
     environment:
@@ -18,11 +22,10 @@ services:
       - ./output:/app/output
 
   frontend:
-    build: .
+    build: ./frontend_web
     ports:
-      - "8501:8501"
-    environment:
-      - BACKEND_URL=http://backend:8000
+      - "8501:80"
+    depends_on:
+      - backend
     volumes:
-      - .:/app
-    command: ["streamlit", "run", "frontend/app.py", "--server.port", "8501", "--server.address", "0.0.0.0"]
+      - ./output:/exports:ro
