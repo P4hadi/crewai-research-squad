@@ -1,25 +1,25 @@
 :root {
   color-scheme:light;
-  --paper:#f9fafd; --side:#f0f3f9; --card:white; --raised:#fff; --hover:#e7edf8;
-  --ink:#152442; --sub:#50607a; --muted:#616f86; --line:#dee4ef; --edge:#ced7e7;
-  --accent:#2856d9; --active:#2048bb; --accent-bg:#eaf0ff; --stripe:#f6f8fe;
+  --paper:#FFFFFF; --card:#F4F4F5; --side:var(--card); --raised:var(--paper); --hover:#EBEBEE;
+  --ink:#18181B; --muted:#52525B; --sub:var(--muted); --line:#E4E4E7; --edge:var(--line);
+  --accent:#E11D48; --on-accent:#FFFFFF; --active:#BE123C; --accent-bg:#FFE4E6; --stripe:#FAFAFA;
   --good:#167653; --good-bg:#e0f5ed; --warn:#90500d; --warn-bg:#fff0d6;
-  --bad:#ad353e; --bad-bg:#ffe9eb; --purple:#7655c9; --purple-bg:#f1ebff;
-  --code:#edf1f8; --code-text:#263658; --sun:#ffbf76; --far:#d8e4fa;
-  --mid:#98b9f2; --snow:#fff; --middle:#6e97e6; --ridge:#375dba;
-  --shadow:0 8px 25px #17366909,0 2px 4px #17366905;
+  --bad:#ad353e; --bad-bg:#ffe9eb; --purple:#7C3AED; --purple-bg:#EDE9FE;
+  --code:#E4E4E7; --code-text:#18181B; --sun:#FB7185; --far:#EDE9FE;
+  --mid:#C4B5FD; --snow:#fff; --middle:#A78BFA; --ridge:#7C3AED;
+  --shadow:0 8px 25px #18181B09,0 2px 4px #18181B05;
   --serif:Georgia,'Times New Roman',serif;
   --ui:Inter,'Segoe UI',system-ui,sans-serif;
 }
 [data-theme="dark"] {
   color-scheme:dark;
-  --paper:#101625; --side:#141d30; --card:#192339; --raised:#1e2a42; --hover:#233352;
-  --ink:#f0f4ff; --sub:#c2cee4; --muted:#a0b1ce; --line:#2c3953; --edge:#40506d;
-  --accent:#98b7ff; --active:#c4d7ff; --accent-bg:#223662; --stripe:#1e2941;
+  --paper:#09090B; --card:#18181B; --hover:#222225;
+  --ink:#FAFAFA; --muted:#A1A1AA; --line:#27272A;
+  --accent:#FB7185; --on-accent:#18181B; --active:#FDA4AF; --accent-bg:#451723; --stripe:#131315;
   --good:#69e1b2; --good-bg:#133d36; --warn:#ffd08a; --warn-bg:#49361f;
-  --bad:#ffabb1; --bad-bg:#482432; --purple:#c7b4ff; --purple-bg:#33294d;
-  --code:#101928; --code-text:#d1def7; --sun:#ffe4b1; --far:#263f66;
-  --mid:#4567a0; --snow:#aec5eb; --middle:#38558b; --ridge:#243860;
+  --bad:#ffabb1; --bad-bg:#482432; --purple:#A78BFA; --purple-bg:#30234B;
+  --code:#09090B; --code-text:#FAFAFA; --sun:#FDA4AF; --far:#332452;
+  --mid:#6445A6; --snow:#DDD6FE; --middle:#50348C; --ridge:#362460;
   --shadow:0 12px 34px #0002;
 }
 * {box-sizing:border-box}
@@ -37,9 +37,8 @@ button,.button {display:inline-flex;align-items:center;justify-content:center;ga
   border:1px solid var(--edge);padding:10px 15px;text-decoration:none;background:var(--raised)}
 button:disabled {cursor:not-allowed;opacity:.55}
 button:enabled:hover,.button:hover {background:var(--hover)}
-button.primary {color:white;background:#315cdd;border-color:#315cdd;box-shadow:0 2px 5px #183f9a20;padding:13px 20px}
-button.primary:hover:enabled {background:#204bca}
-[data-theme=dark] button.primary {background:#416def;border-color:#527cfb}
+button.primary {color:var(--on-accent);background:var(--accent);border-color:var(--accent);box-shadow:0 2px 5px #18181B14;padding:13px 20px}
+button.primary:hover:enabled {background:var(--active);border-color:var(--active)}
 .quiet,.icon-only {border:none;padding:6px;background:transparent;color:var(--sub)}
 .icon-only {height:34px;width:34px;flex-shrink:0}
 .quiet:enabled:hover,.icon-only:enabled:hover {color:var(--accent)}
@@ -59,10 +58,10 @@ input,textarea {background:var(--paper);border:1px solid var(--edge);width:100%;
 textarea {display:block;min-height:74px;resize:vertical;line-height:1.5}
 textarea::placeholder,input::placeholder {color:var(--muted)}
 textarea:focus,input:focus {outline:0;box-shadow:0 0 0 3px var(--accent-bg);border-color:var(--accent)}
-input[type=checkbox] {width:18px;height:18px;accent-color:#315cdd;cursor:pointer;flex:none}
+input[type=checkbox] {width:18px;height:18px;accent-color:var(--accent);cursor:pointer;flex:none}
 summary {cursor:pointer;overflow-wrap:anywhere}
 dialog {color:var(--ink);width:min(94%,490px);padding:26px}
-dialog::backdrop,#shade {background:#09153170;backdrop-filter:blur(3px)}
+dialog::backdrop,#shade {background:#09090B70;backdrop-filter:blur(3px)}
 dialog li {margin-top:18px;color:var(--sub)}
 dialog ol {padding-left:20px}
 dialog strong {display:block;color:var(--ink)}

@@ -34,10 +34,10 @@ header .quiet {font-weight:500;font-size:14px;gap:8px}
 main {width:min(920px,88%);margin:auto;padding-bottom:58px}
 .hero {isolation:isolate;position:relative;display:flex;flex-direction:column;justify-content:center;
   padding:42px 0 40px;min-height:226px}
-.landscape {position:absolute;bottom:0;right:0;width:61%;z-index:-1;color:var(--accent)}
+.landscape {position:absolute;bottom:0;right:0;width:61%;z-index:-1;color:var(--purple)}
 .landscape #fir {fill:inherit}
-[data-theme=dark] .landscape {--ink:#0b1324}
-.eyebrow {color:var(--accent);gap:7px;letter-spacing:.15em;margin-bottom:13px}
+[data-theme=dark] .landscape {--ink:var(--paper)}
+.eyebrow {color:var(--purple);gap:7px;letter-spacing:.15em;margin-bottom:13px}
 .eyebrow .icon {width:17px}
 .hero p {font-size:16px;max-width:47%;margin-top:11px}
 #brief {padding:30px 32px;border-radius:0 0 17px 17px;border-top-left-radius:16px;position:relative}
@@ -45,7 +45,7 @@ main {width:min(920px,88%);margin:auto;padding-bottom:58px}
 #focus {min-height:72px;font-size:15px}
 .form-end {margin-top:24px;gap:14px}
 .form-end small {gap:7px}
-.form-end small svg {color:var(--accent);width:17px}
+.form-end small svg {color:var(--purple);width:17px}
 #start {min-height:46px;gap:14px}
 .suggestions {margin-top:30px}
 .suggestions .row {margin-bottom:14px}
@@ -54,7 +54,7 @@ main {width:min(920px,88%);margin:auto;padding-bottom:58px}
 #shuffle .icon {width:16px}
 #topics {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:15px}
 #topics button {padding:17px 18px 18px;border-radius:13px;display:grid;grid-template-columns:1fr auto;
- text-align:left;align-content:start;align-items:start;gap:12px;line-height:1.5;font-weight:550;border-color:var(--line);box-shadow:0 2px 3px #12265b04}
+ text-align:left;align-content:start;align-items:start;gap:12px;line-height:1.5;font-weight:550;border-color:var(--line);box-shadow:0 2px 3px #18181B04}
 #topics button:hover {background:var(--card);border-color:var(--accent);box-shadow:var(--shadow)}
 #topics .icon:last-of-type {color:var(--muted);width:16px}
 #topics span:last-child {grid-column:1/-1}
@@ -73,7 +73,7 @@ main {width:min(920px,88%);margin:auto;padding-bottom:58px}
 .stepper b {border-radius:50%;display:grid;place-items:center;width:25px;height:25px;background:var(--hover);flex:none}
 .stepper .done b {color:var(--good);background:var(--good-bg)}
 .stepper .current {color:var(--accent)}
-.stepper .current b {color:white;background:#315cdd;box-shadow:0 0 0 4px var(--accent-bg)}
+.stepper .current b {color:var(--on-accent);background:var(--accent);box-shadow:0 0 0 4px var(--accent-bg)}
 .status-panel {text-align:center;padding:48px 18px}
 .status-panel .icon {width:32px;height:32px;color:var(--accent);margin-bottom:16px}
 .status-panel p {margin:10px auto 20px;max-width:52ch}

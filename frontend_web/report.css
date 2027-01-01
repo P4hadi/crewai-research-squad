@@ -7,7 +7,7 @@
 .verification>summary::-webkit-details-marker {display:none}
 .verification>summary:after {content:"";width:7px;height:7px;border:solid var(--muted);border-width:0 2px 2px 0;transform:rotate(45deg);margin:0 5px 4px}
 .verification[open]>summary:after {transform:rotate(225deg);margin-bottom:-3px}
-.verification>summary svg {color:var(--accent)}
+.verification>summary svg {color:var(--purple)}
 .verification>summary strong {flex:1}
 .verification[open] {padding-bottom:20px!important}
 .verification .metrics {margin:18px 0;padding:15px;background:var(--stripe);border-radius:9px}
@@ -31,13 +31,13 @@ pre {overflow:auto;max-height:350px;padding:16px;margin-top:10px}
 .paper :is(h3,h4,h5,h6) {font-size:1.1em}
 .paper a.cite {display:inline-block;vertical-align:2px;padding:2px 5px;margin:0 1px;background:var(--accent-bg);color:var(--accent);
  font:600 12px/1.4 var(--ui);border-radius:6px;text-decoration:none}
-.paper .cite:hover {color:var(--paper);background:var(--accent)}
+.paper .cite:hover {color:var(--on-accent);background:var(--accent)}
 .paper li {margin:10px 0}
 .paper :is(ol,ul) {padding-left:24px}
 .paper .references {font:15px/1.6 var(--ui);max-width:none}
 .references li {scroll-margin-top:20px;padding:5px 10px;border-radius:6px}
 .references li:focus {background:var(--accent-bg)}
-blockquote {margin:16px 0;padding:10px 18px;border-left:3px solid var(--accent);background:var(--stripe)}
+blockquote {margin:16px 0;padding:10px 18px;border-left:3px solid var(--purple);background:var(--stripe)}
 .paper .table-scroll {overflow-x:auto;max-width:100%;border-radius:10px;border:1px solid var(--line)}
 table {font:14px/1.6 var(--ui);width:100%;border-collapse:collapse;min-width:560px;text-align:left}
 th {background:var(--hover)}
