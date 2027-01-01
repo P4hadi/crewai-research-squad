@@ -10,3 +10,4 @@ __pycache__/
 memory/
 .ipynb_checkpoints/
 *.log
+research.db-*

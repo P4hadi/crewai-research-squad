@@ -12,8 +12,10 @@ pip-log.txt
 pip-delete-this-directory.txt
 .venv
 research.db
-output/*.md
 .vscode/
 .idea/
 .DS_Store
 *.log
+research.db-*
+/output/
+/app/output/
